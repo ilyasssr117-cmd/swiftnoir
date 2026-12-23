@@ -159,20 +159,24 @@ enum DiskCache {
     }
 }
 
-// MARK: - Thumbnail cache (progressive, memory + bounded disk)
+// MARK: - Thumbnail cache (bounded progressive preview + final downsample)
 
-/// ImageIO incremental source: large JPEGs can produce a small preview as
-/// network chunks arrive, before the final 2x/3x cell-sized decode.
+/// Two small ImageIO previews restore early visual feedback without the old
+/// unbounded repeated decoding. The final poster is decoded once at cell size.
 private final class IncrementalThumbDecoder: @unchecked Sendable {
     private let source = CGImageSourceCreateIncremental(nil)
     private let lock = NSLock()
     private var lastDecodedBytes = 0
+    private var updates = 0
 
     func preview(_ data: Data, maxPixel: Int) -> UIImage? {
         lock.lock()
         defer { lock.unlock() }
-        guard data.count >= lastDecodedBytes + 48 * 1024 else { return nil }
+        guard updates < kMaxThumbnailProgressUpdates,
+              data.count >= lastDecodedBytes + 24 * 1024,
+              let source else { return nil }
         lastDecodedBytes = data.count
+        updates += 1
         CGImageSourceUpdateData(source, data as CFData, false)
         guard CGImageSourceGetCount(source) > 0 else { return nil }
         let options: [CFString: Any] = [
@@ -187,21 +191,28 @@ private final class IncrementalThumbDecoder: @unchecked Sendable {
     }
 }
 
-/// Decodes only to the requested display-pixel size. Memory is cost-bounded
-/// and disk is bounded by both age, file count and aggregate bytes.
+private typealias ThumbnailPreviewHandler = @MainActor @Sendable (UIImage) -> Void
+
 final class ImageCache: @unchecked Sendable {
     static let shared = ImageCache()
 
+    private struct Flight {
+        let id: UUID
+        let task: Task<UIImage?, Never>
+    }
+
     private let memory = NSCache<NSString, UIImage>()
     private let lock = NSLock()
-    private var flights: [String: Task<UIImage?, Never>] = [:]
+    private var flights: [String: Flight] = [:]
     private var subscribers: [String: Set<UUID>] = [:]
-    private var previewHandlers: [String: [UUID: @Sendable (UIImage) -> Void]] = [:]
-    private let maxObjects = 180
-    private let memoryCostLimit = 64 * 1024 * 1024
-    private let diskByteLimit: Int64 = 128 * 1024 * 1024
-    private let diskFileLimit = 180
+    private var previewHandlers: [String: [UUID: ThumbnailPreviewHandler]] = [:]
+    private let maxObjects = NOIRResourceBudget.current.isLowMemory ? 64 : 100
+    private let memoryCostLimit = NOIRResourceBudget.current.thumbnailMemoryBytes
+    private let diskByteLimit = NOIRResourceBudget.current.thumbnailDiskBytes
+    private let diskFileLimit = NOIRResourceBudget.current.thumbnailDiskFiles
     private let stalePeriod: TimeInterval = 14 * 24 * 3600
+    private let diskPruneLock = NSLock()
+    private var lastDiskPruneAt = Date.distantPast
     private var memoryWarningObserver: NSObjectProtocol?
 
     private init() {
@@ -213,6 +224,7 @@ final class ImageCache: @unchecked Sendable {
                 self?.memory.removeAllObjects()
             }
         pruneDisk()
+        lastDiskPruneAt = Date()
     }
 
     private func dir() -> URL? {
@@ -223,8 +235,13 @@ final class ImageCache: @unchecked Sendable {
         return d
     }
 
+    private func boundedPixel(_ requested: Int) -> Int {
+        min(NOIRResourceBudget.current.thumbnailMaxPixel, max(180, requested))
+    }
+
     private func cacheKey(_ url: String, maxPixel: Int) -> String {
-        let bucket = min(1024, max(180, ((maxPixel + 63) / 64) * 64))
+        let bucket = min(NOIRResourceBudget.current.thumbnailMaxPixel,
+                         max(180, ((maxPixel + 63) / 64) * 64))
         return "\(url)|px=\(bucket)"
     }
 
@@ -233,7 +250,9 @@ final class ImageCache: @unchecked Sendable {
     }
 
     private func cost(_ image: UIImage) -> Int {
-        guard let cg = image.cgImage else { return Int(image.size.width * image.size.height * 4) }
+        guard let cg = image.cgImage else {
+            return Int(image.size.width * image.size.height * 4)
+        }
         return cg.bytesPerRow * cg.height
     }
 
@@ -242,39 +261,46 @@ final class ImageCache: @unchecked Sendable {
     }
 
     func image(
-        url: String, referer: String, targetMaxPixel: Int = 600,
-        onPreview: (@Sendable (UIImage) -> Void)? = nil
+        url: String, referer: String, targetMaxPixel: Int = 480,
+        priority: TaskPriority = .userInitiated,
+        onPreview: ThumbnailPreviewHandler? = nil
     ) async -> UIImage? {
-        let key = cacheKey(url, maxPixel: targetMaxPixel)
+        let pixel = boundedPixel(targetMaxPixel)
+        let key = cacheKey(url, maxPixel: pixel)
         if let hit = memory.object(forKey: key as NSString) {
-            onPreview?(hit)
+            if let onPreview {
+                Task { @MainActor in onPreview(hit) }
+            }
             return hit
         }
 
         let subscriber = UUID()
         lock.lock()
-        let task: Task<UIImage?, Never>
+        let flight: Flight
         if let existing = flights[key] {
-            task = existing
+            flight = existing
         } else {
-            task = Task { [self] in
+            let id = UUID()
+            // A visible card uses userInitiated priority. Speculative prefetches
+            // explicitly use utility priority and never jump ahead of the UI.
+            let task = Task(priority: priority) { [self] in
                 let loaded = await load(url: url, referer: referer,
-                                        key: key, targetMaxPixel: targetMaxPixel)
+                                        key: key, targetMaxPixel: pixel)
                 lock.lock()
-                flights.removeValue(forKey: key)
+                previewHandlers.removeValue(forKey: key)
+                if flights[key]?.id == id { flights.removeValue(forKey: key) }
                 lock.unlock()
                 return loaded
             }
-            flights[key] = task
+            flight = Flight(id: id, task: task)
+            flights[key] = flight
         }
         subscribers[key, default: []].insert(subscriber)
-        if let onPreview {
-            previewHandlers[key, default: [:]][subscriber] = onPreview
-        }
+        if let onPreview { previewHandlers[key, default: [:]][subscriber] = onPreview }
         lock.unlock()
 
         let result = await withTaskCancellationHandler {
-            await task.value
+            await flight.task.value
         } onCancel: {
             self.removeSubscriber(subscriber, key: key)
         }
@@ -290,7 +316,7 @@ final class ImageCache: @unchecked Sendable {
             if subscribers[key]?.isEmpty == true {
                 subscribers.removeValue(forKey: key)
                 previewHandlers.removeValue(forKey: key)
-                cancel = flights.removeValue(forKey: key)
+                cancel = flights.removeValue(forKey: key)?.task
             }
         }
         lock.unlock()
@@ -301,7 +327,9 @@ final class ImageCache: @unchecked Sendable {
         lock.lock()
         let handlers = previewHandlers[key].map { Array($0.values) } ?? []
         lock.unlock()
-        for handler in handlers { handler(image) }
+        for handler in handlers {
+            Task { @MainActor in handler(image) }
+        }
     }
 
     private func load(url: String, referer: String, key: String,
@@ -316,16 +344,20 @@ final class ImageCache: @unchecked Sendable {
             return image
         }
 
-        // One bounded retry for transient CDN/Referer failures. Each request
-        // emits ImageIO previews at 48KB increments; the final decode is
-        // capped to the cell's physical pixel size.
+        // One bounded retry for transient CDN/Referer failures. Each attempt
+        // emits at most two small previews; the final poster is decoded once
+        // at the cell's physical-pixel size.
         for attempt in 0..<2 {
             if Task.isCancelled { return nil }
+            // A new incremental decoder per network attempt prevents a failed
+            // first response from contaminating the retry's image bytes.
             let decoder = IncrementalThumbDecoder()
             let data = await Net.getImageBytes(
-                url, referer: attempt == 0 ? referer : "", timeout: 5,
-                maxBytes: 8 * 1024 * 1024,
+                url, referer: attempt == 0 ? referer : "",
+                timeout: 4.5, maxBytes: NOIRResourceBudget.current.maxImageBytes,
                 onProgress: { [weak self] bytes in
+                    // ImageIO work runs away from URLSession's delegate queue;
+                    // each attempt can publish no more than two tiny previews.
                     Task.detached(priority: .utility) {
                         guard let preview = decoder.preview(
                             bytes, maxPixel: targetMaxPixel) else { return }
@@ -334,10 +366,13 @@ final class ImageCache: @unchecked Sendable {
                 })
             if Task.isCancelled { return nil }
             if let data, let image = downsample(data, maxPixel: targetMaxPixel) {
+                if Task.isCancelled { return nil }
                 if let file = fileURL(key),
-                   let jpeg = image.jpegData(compressionQuality: 0.84) {
+                   let jpeg = autoreleasepool(invoking: {
+                       image.jpegData(compressionQuality: 0.80)
+                   }) {
                     try? jpeg.write(to: file, options: .atomic)
-                    pruneDisk()
+                    pruneDiskIfNeeded()
                 }
                 cache(image, key: key)
                 return image
@@ -350,36 +385,51 @@ final class ImageCache: @unchecked Sendable {
     }
 
     private func downsample(_ data: Data, maxPixel: Int) -> UIImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-            return nil // never fall back to a full-resolution UIImage(data:) decode
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+                return nil
+            }
+            let px = CGFloat(boundedPixel(maxPixel))
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: px,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceShouldCache: true,
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(
+                source, 0, options as CFDictionary) else { return nil }
+            return UIImage(cgImage: cg)
         }
-        let px = CGFloat(min(1024, max(180, maxPixel)))
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: px,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceShouldCache: true,
-        ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(
-            source, 0, options as CFDictionary) else { return nil }
-        return UIImage(cgImage: cg)
     }
 
-    /// Prefetch only the next visible-screen window. The caller's SwiftUI
-    /// task owns cancellation; when all cell/prefetch subscribers disappear,
-    /// the underlying URLSession task is cancelled through Net.
-    func prefetch(_ videos: [VideoItem], targetMaxPixel: Int = 600) async {
+    /// Speculative poster prefetch is disabled on low-memory devices. Visible
+    /// cells load themselves, so they never queue behind off-screen downloads.
+    func prefetch(_ videos: [VideoItem], targetMaxPixel: Int = 480) async {
+        let limit = NOIRResourceBudget.current.thumbnailPrefetchCount
         await withTaskGroup(of: Void.self) { group in
-            for video in videos.prefix(16) {
+            for video in videos.prefix(limit) {
                 group.addTask {
                     let ref = video.referer.isEmpty ? video.url : video.referer
                     _ = await self.image(url: video.thumb, referer: ref,
-                                         targetMaxPixel: targetMaxPixel)
+                                         targetMaxPixel: targetMaxPixel,
+                                         priority: .utility)
                 }
             }
             await group.waitForAll()
         }
+    }
+
+    private func pruneDiskIfNeeded() {
+        diskPruneLock.lock()
+        let now = Date()
+        guard now.timeIntervalSince(lastDiskPruneAt) >= 30 else {
+            diskPruneLock.unlock()
+            return
+        }
+        lastDiskPruneAt = now
+        diskPruneLock.unlock()
+        pruneDisk()
     }
 
     private func pruneDisk() {
@@ -412,10 +462,10 @@ final class ImageCache: @unchecked Sendable {
 
     func clear() async {
         lock.lock()
-        let tasks = Array(flights.values)
-        flights = [:]
-        subscribers = [:]
-        previewHandlers = [:]
+        let tasks = flights.values.map(\.task)
+        flights.removeAll()
+        subscribers.removeAll()
+        previewHandlers.removeAll()
         lock.unlock()
         tasks.forEach { $0.cancel() }
         memory.removeAllObjects()
@@ -426,3 +476,4 @@ final class ImageCache: @unchecked Sendable {
         }
     }
 }
+

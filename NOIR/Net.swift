@@ -326,15 +326,68 @@ final class AsyncGate: @unchecked Sendable {
     }
 }
 
-let kMaxConcurrentPageRequests = 24
-let kMaxConcurrentImageRequests = 6
+/// Device-aware budgets. iPhone XS has 4 GB of physical RAM, so it uses
+/// the conservative profile: fewer concurrent HTML parses/downloads, fewer
+/// thumbnail decodes, and a smaller decoded-image cache. The faster profile
+/// is used only on devices with more than 4 GB of physical memory.
+struct NOIRResourceBudget: Equatable {
+    let isLowMemory: Bool
+    let maxConcurrentPageRequests: Int
+    let maxConcurrentImageRequests: Int
+    let maxConcurrentSearchParses: Int
+    let maxConcurrentMirrorChecks: Int
+    let maxPageBodyBytes: Int
+    let maxImageBytes: Int
+    let thumbnailMemoryBytes: Int
+    let thumbnailDiskBytes: Int64
+    let thumbnailDiskFiles: Int
+    let thumbnailPrefetchCount: Int
+    let thumbnailMaxPixel: Int
+    let maxSearchRawItems: Int
+    let maxSearchPoolItems: Int
+    let maxSourcePageItems: Int
+    let maxCumulativeItems: Int
+    let searchPoolEntries: Int
+    let searchMemoryEntries: Int
+
+    static func forPhysicalMemory(_ bytes: UInt64) -> NOIRResourceBudget {
+        let low = bytes <= 4_294_967_296 // 4 GiB; includes iPhone XS (4 GB).
+        return NOIRResourceBudget(
+            isLowMemory: low,
+            maxConcurrentPageRequests: low ? 10 : 12,
+            maxConcurrentImageRequests: low ? 4 : 5,
+            maxConcurrentSearchParses: low ? 2 : 4,
+            maxConcurrentMirrorChecks: low ? 3 : 5,
+            maxPageBodyBytes: low ? 1024 * 1024 : 1500 * 1024,
+            maxImageBytes: 8 * 1024 * 1024,
+            thumbnailMemoryBytes: low ? 24 * 1024 * 1024 : 40 * 1024 * 1024,
+            thumbnailDiskBytes: low ? 80 * 1024 * 1024 : 112 * 1024 * 1024,
+            thumbnailDiskFiles: low ? 120 : 160,
+            thumbnailPrefetchCount: low ? 0 : 2,
+            thumbnailMaxPixel: low ? 480 : 720,
+            maxSearchRawItems: low ? 600 : 1000,
+            maxSearchPoolItems: low ? 480 : 800,
+            maxSourcePageItems: low ? 48 : 64,
+            maxCumulativeItems: low ? 48 : 64,
+            searchPoolEntries: low ? 2 : 3,
+            searchMemoryEntries: low ? 6 : 10
+        )
+    }
+
+    static let current = NOIRResourceBudget.forPhysicalMemory(
+        ProcessInfo.processInfo.physicalMemory)
+}
+
+let kMaxConcurrentPageRequests = NOIRResourceBudget.current.maxConcurrentPageRequests
+let kMaxConcurrentImageRequests = NOIRResourceBudget.current.maxConcurrentImageRequests
+let kMaxThumbnailProgressUpdates = 2
 private let pageGate = AsyncGate(kMaxConcurrentPageRequests)
 
-/// Thumbnail traffic has its own smaller budget and cannot starve search.
+/// Thumbnail traffic has its own conservative budget and cannot starve search.
 private let imageGate = AsyncGate(kMaxConcurrentImageRequests)
 
-/// Largest page body we read.
-let kMaxBody = 1500 * 1024
+/// Largest HTML/search page body we read; lower on 4 GB devices to bound DOM memory.
+let kMaxBody = NOIRResourceBudget.current.maxPageBodyBytes
 /// Hard cap for one binary response (AES segment / manifest / key).
 let kMaxSegmentBytes = 16 * 1024 * 1024
 
@@ -365,6 +418,7 @@ private final class FetchDelegate: NSObject, URLSessionDataDelegate,
     private var continuation: CheckedContinuation<RawResponse?, Never>?
     private var dataTask: URLSessionDataTask?
     private var nextProgressBytes = 32 * 1024
+    private var progressEmissions = 0
     private let onProgress: (@Sendable (Data) -> Void)?
     private let lock = NSLock()
 
@@ -435,9 +489,15 @@ private final class FetchDelegate: NSObject, URLSessionDataDelegate,
         if data.count < cap {
             data.append(chunk.prefix(cap - data.count))
         }
-        if self.onProgress != nil && data.count >= nextProgressBytes {
-            preview = data
-            nextProgressBytes = max(data.count + 128 * 1024, data.count * 2)
+        // At most two progressive snapshots: one early preview and one
+        // refinement. The previous adaptive callback decoded the same poster
+        // many times and competed with SwiftUI scrolling on 4 GB devices.
+        if self.onProgress != nil
+            && progressEmissions < kMaxThumbnailProgressUpdates
+            && data.count >= nextProgressBytes {
+            preview = Data(data.prefix(min(data.count, 512 * 1024)))
+            progressEmissions += 1
+            nextProgressBytes = 256 * 1024
         }
         if data.count >= cap {
             // get() accepts a capped prefix; getBytes() rejects oversize.
@@ -546,8 +606,8 @@ enum Net {
         defer { pageGate.release() }
         if Task.isCancelled || cancelled?() == true { return nil }
         // Existing callers retain a single total budget. Search may provide a
-        // separate bounded queue wait so the second source wave still gets a
-        // full request timeout after the first 24 slots become available.
+        // separate bounded queue wait so a later source wave can still get a
+        // request timeout after the current gate occupants finish.
         let remaining = queueTimeout == nil
             ? timeout - Date().timeIntervalSince(startedAt) : timeout
         guard remaining > 0.05, let u = URL(string: url) else { return nil }

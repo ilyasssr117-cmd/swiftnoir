@@ -23,6 +23,20 @@ struct SearchView: View {
     @State private var loadTask: Task<Void, Never>?
     @State private var debounceTask: Task<Void, Never>?
 
+    /// Keep page 1, the current page, and the most recent neighbouring page.
+    /// SearchEngine retains the committed ordering, so evicted UI pages can be
+    /// reconstructed without holding every 60-item array in RAM.
+    private func rememberPage(_ items: [VideoItem], number: Int) {
+        pageCache[number] = items
+        while pageCache.count > 3 {
+            let removable = pageCache.keys.filter { $0 != 1 && $0 != number }
+                .sorted().first ?? pageCache.keys.filter { $0 != number }.sorted().first
+            guard let removable else { break }
+            pageCache.removeValue(forKey: removable)
+            donePages.remove(removable)
+        }
+    }
+
     @ObservedObject private var store = Store.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.noirTabActive) private var tabActive
@@ -280,9 +294,13 @@ struct SearchView: View {
         loadTask = Task { @MainActor in
             for await list in stream {
                 if Task.isCancelled { return }
-                videos = list
+                if list.map(\.key) != videos.map(\.key) {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        videos = list
+                    }
+                }
                 loading = false
-                pageCache[targetPage] = list
+                rememberPage(list, number: targetPage)
             }
             if !Task.isCancelled {
                 donePages.insert(targetPage)
@@ -319,7 +337,7 @@ struct SearchView: View {
                 videos = []
             }
             debounceTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 700_000_000)
+                try? await Task.sleep(nanoseconds: 350_000_000)
                 if !Task.isCancelled { search(v) }
             }
         } else if searched {

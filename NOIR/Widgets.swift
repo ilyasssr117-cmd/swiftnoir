@@ -76,72 +76,100 @@ struct Wordmark: View {
     }
 }
 
-/// Thumbnail pipeline: matte skeleton -> incremental ImageIO preview ->
-/// cell-sized final decode. The image is always an overlay, so loading
-/// never changes the card's aspect ratio or row height.
+/// Low-memory thumbnail cell: stable matte placeholder, two-stage ImageIO
+/// preview/final image, and a short native crossfade.
 struct VideoThumb: View {
     var video: VideoItem
-    var targetMaxPixel: Int = 600
+    var targetMaxPixel: Int = 480
     @State private var image: UIImage?
     @State private var preview: UIImage?
+    @State private var imageIsFinal = false
+    @State private var finalImageOpacity = 0.0
+    @State private var loadID = UUID()
     @State private var failed = false
-    @State private var pulsing = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.noirTabActive) private var tabActive
 
-    private var shownImage: UIImage? { image ?? preview }
-
     var body: some View {
-        LinearGradient(colors: [N.surface2, N.fill],
-                       startPoint: .topLeading, endPoint: .bottomTrailing)
-            .overlay {
-                if let shownImage {
-                    Image(uiImage: shownImage)
-                        .resizable()
-                        .scaledToFill()
-                        .transition(.opacity)
-                } else {
-                    Image(systemName: "play.rectangle")
-                        .font(.system(size: 28))
-                        .foregroundColor(N.faint)
-                        .opacity(failed || reduceMotion
-                                 ? 1 : (pulsing ? 1 : 0.35))
-                }
+        ZStack {
+            LinearGradient(
+                colors: [Color(hex: 0x0A0A0B), Color(hex: 0x14070A)],
+                startPoint: .topLeading, endPoint: .bottomTrailing)
+            if let preview {
+                Image(uiImage: preview)
+                    .resizable()
+                    .scaledToFill()
+                    .opacity(image == nil ? 1 : 0)
+                    .transition(.opacity)
             }
-            .clipped()
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 0.9)
-                    .repeatForever(autoreverses: true)) {
-                    pulsing = true
-                }
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .opacity(finalImageOpacity)
+                    .transition(.opacity)
             }
-            .task(id: "\(video.thumb)|\(targetMaxPixel)|\(tabActive)") {
-                guard tabActive else { return }
-                image = nil
-                preview = nil
-                failed = false
-                let referer = video.referer.isEmpty ? video.url : video.referer
-                let loaded = await ImageCache.shared.image(
-                    url: video.thumb, referer: referer,
-                    targetMaxPixel: targetMaxPixel,
-                    onPreview: { incoming in
-                        Task { @MainActor in
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                preview = incoming
-                            }
+            if image == nil && preview == nil {
+                Image(systemName: failed ? "photo" : "play.rectangle.fill")
+                    .font(.system(size: 24, weight: .medium))
+                    .foregroundColor(N.red.opacity(failed ? 0.30 : 0.20))
+            }
+        }
+        .clipped()
+        .onDisappear {
+            // Cancelling the task releases the shared request subscription;
+            // clearing both images avoids retaining decoded RAM off-screen.
+            loadID = UUID()
+            image = nil
+            preview = nil
+            imageIsFinal = false
+            finalImageOpacity = 0
+        }
+        .task(id: "\(video.thumb)|\(targetMaxPixel)|\(tabActive)") {
+            guard tabActive else { return }
+            let requestID = UUID()
+            loadID = requestID
+            image = nil
+            preview = nil
+            imageIsFinal = false
+            finalImageOpacity = 0
+            failed = false
+
+            let referer = video.referer.isEmpty ? video.url : video.referer
+            let loaded = await ImageCache.shared.image(
+                url: video.thumb, referer: referer,
+                targetMaxPixel: targetMaxPixel,
+                onPreview: { incoming in
+                    guard self.loadID == requestID,
+                          !self.imageIsFinal else { return }
+                    if self.reduceMotion {
+                        self.preview = incoming
+                    } else {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            self.preview = incoming
                         }
-                    })
-                guard !Task.isCancelled else { return }
-                if let loaded {
-                    withAnimation(.easeOut(duration: 0.20)) {
-                        image = loaded
-                        preview = nil
                     }
+                })
+
+            guard !Task.isCancelled, loadID == requestID else { return }
+            if let loaded {
+                imageIsFinal = true
+                if reduceMotion {
+                    image = loaded
+                    finalImageOpacity = 1
+                    preview = nil
                 } else {
-                    failed = true
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        image = loaded
+                        finalImageOpacity = 1
+                    }
+                    try? await Task.sleep(nanoseconds: 240_000_000)
+                    if loadID == requestID { preview = nil }
                 }
+            } else {
+                failed = true
             }
+        }
     }
 }
 
@@ -276,6 +304,8 @@ struct VideoCard: View {
     @ObservedObject private var store = Store.shared
     @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .body) private var scaledCard: CGFloat = 13.5
+    @State private var appeared = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationLink(value: WatchRoute(video: video, related: related)) {
@@ -321,6 +351,14 @@ struct VideoCard: View {
             }
         }
         .buttonStyle(TapStyle(pressedOpacity: 0.7))
+        .opacity(appeared ? 1 : 0)
+        .onAppear {
+            if reduceMotion {
+                appeared = true
+            } else {
+                withAnimation(.easeOut(duration: 0.22)) { appeared = true }
+            }
+        }
     }
 }
 
@@ -341,24 +379,32 @@ struct VideoGrid: View {
         let cellWidth = (UIScreen.main.bounds.width - Layout.margin * 2
                          - CGFloat(max(0, columns.count - 1)) * 12)
             / CGFloat(max(1, columns.count))
-        let targetPixels = min(720, Int(cellWidth * UIScreen.main.scale))
-        let window = max(6, columns.count * 3)
+        let targetPixels = min(NOIRResourceBudget.current.thumbnailMaxPixel,
+                               Int(cellWidth * UIScreen.main.scale))
         LazyVGrid(columns: columns, spacing: 18) {
             ForEach(shown.indices, id: \.self) { index in
                 let video = shown[index]
                 VideoCard(video: video, related: related ?? shown,
                           targetMaxPixel: targetPixels)
                     .task(id: "prefetch-\(video.key)-\(tabActive)") {
-                        guard tabActive, index % window == 0 else { return }
-                        // Visible cells load themselves. Warm the next full
-                        // viewport-sized window, not just two extra cards.
-                        let upcoming = Array(shown.dropFirst(index + window)
-                            .prefix(window))
-                        guard !upcoming.isEmpty else { return }
+                        // One prefetch task per grid. Visible cells load
+                        // themselves; speculative posters are disabled on
+                        // iPhone XS so they cannot compete with visible cards.
+                        guard tabActive, index == 0 else { return }
+                        let upcoming = Array(shown.dropFirst(1).prefix(
+                            NOIRResourceBudget.current.thumbnailPrefetchCount))
                         await ImageCache.shared.prefetch(
                             upcoming, targetMaxPixel: targetPixels)
-                        if !Task.isCancelled {
-                            await Streams.prefetch(Array(upcoming.prefix(2)))
+                        if let first = shown.first {
+                            // On iPhone XS, let visible posters claim the image
+                            // gate and finish their first paint before warming a
+                            // stream resolver. This keeps scroll/render work ahead
+                            // of speculative network and parsing work.
+                            if NOIRResourceBudget.current.isLowMemory {
+                                try? await Task.sleep(nanoseconds: 700_000_000)
+                                guard !Task.isCancelled, tabActive else { return }
+                            }
+                            await Streams.prefetch([first])
                         }
                     }
             }
@@ -474,44 +520,51 @@ struct Loading: View {
 /// Placeholder grid shown while the first results load: the layout is
 /// already in place, so nothing jumps when real cards arrive.
 struct SkeletonGrid: View {
-    @State private var pulsing = false
-    @Environment(\.colorScheme) private var colorScheme
+    @State private var shimmer = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         LazyVGrid(columns: videoGridColumns(
                     innerWidth: UIScreen.main.bounds.width - Layout.margin * 2),
                   spacing: 18) {
-                ForEach(0..<8, id: \.self) { _ in
-                    VStack(alignment: .leading, spacing: 0) {
-                        RoundedRectangle(cornerRadius: N.rCard, style: .continuous)
-                            .fill(N.surface2)
-                            .aspectRatio(16 / 9, contentMode: .fit)
-                        Spacer().frame(height: 10)
-                        bar(0.92)
-                        Spacer().frame(height: 7)
-                        bar(0.55)
-                    }
-                    .opacity(reduceMotion ? 1 : (pulsing ? 1 : 0.45))
+            ForEach(0..<8, id: \.self) { _ in
+                VStack(alignment: .leading, spacing: 0) {
+                    RoundedRectangle(cornerRadius: N.rCard, style: .continuous)
+                        .fill(placeholderGradient)
+                        .aspectRatio(16 / 9, contentMode: .fit)
+                    Spacer().frame(height: 10)
+                    bar(0.92)
+                    Spacer().frame(height: 7)
+                    bar(0.55)
                 }
+            }
         }
         .padding(.horizontal, Layout.margin)
         .padding(.bottom, Layout.dockInset)
         .onAppear {
             guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-                pulsing = true
+            withAnimation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true)) {
+                shimmer = true
             }
         }
+    }
+
+    private var placeholderGradient: LinearGradient {
+        LinearGradient(
+            colors: [Color(hex: 0x0A0A0B),
+                     Color(hex: 0x19070C).opacity(shimmer ? 1 : 0.72),
+                     Color(hex: 0x0A0A0B)],
+            startPoint: shimmer ? .topLeading : .bottomTrailing,
+            endPoint: shimmer ? .bottomTrailing : .topLeading)
     }
 
     private func bar(_ fraction: CGFloat) -> some View {
         GeometryReader { geo in
             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .fill(N.surface2)
-                .frame(width: geo.size.width * fraction, height: 10)
+                .fill(N.red.opacity(shimmer ? 0.13 : 0.07))
+                .frame(width: geo.size.width * fraction, height: 8)
         }
-        .frame(height: 10)
+        .frame(height: 8)
     }
 }
 

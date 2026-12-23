@@ -1139,10 +1139,10 @@ final class StableResults {
 /// mixdrop, streamtape or filemoon mirror pass.
 enum ApsMirrorFilter {
     static let playableProviders: Set<String> = ["mixdrop", "streamtape", "filemoon"]
-    static let maxConcurrentVerifications = 8
+    static let maxConcurrentVerifications = NOIRResourceBudget.current.maxConcurrentMirrorChecks
     static let verificationDeadline: TimeInterval = 3
     static let perItemTimeout: TimeInterval = 2.2
-    static let maxCachedVerdicts = 240
+    static let maxCachedVerdicts = 120
 
     private enum VerifyEvent: Sendable {
         case result(index: Int, playable: Bool)
@@ -1389,6 +1389,9 @@ private final class SearchRoundMailbox: @unchecked Sendable {
     func finish() { continuation.finish() }
 }
 
+private let searchHTMLParseGate = AsyncGate(
+    NOIRResourceBudget.current.maxConcurrentSearchParses)
+
 // MARK: - SearchEngine
 
 /// Multi-source search pool. Native source pages are fetched into one
@@ -1399,25 +1402,36 @@ final class SearchEngine: @unchecked Sendable {
     static let shared = SearchEngine()
     static let ttl: TimeInterval = 15 * 60
     static let appPageSize = 60
-    static let firstPaintDeadline: TimeInterval = 2.5
+    static func firstPaintDeadline(for budget: NOIRResourceBudget) -> TimeInterval {
+        budget.isLowMemory ? 1.8 : 2.5
+    }
+    static let firstPaintDeadline: TimeInterval =
+        firstPaintDeadline(for: NOIRResourceBudget.current)
     static let pageOneExpansionRounds = 1
-    static let maxRawPoolItems = 2_400
-    static let maxSourcePageItems = 80
+    static let maxRawPoolItems = NOIRResourceBudget.current.maxSearchRawItems
+    static let maxSourcePageItems = NOIRResourceBudget.current.maxSourcePageItems
     static let maxSearchDuration: TimeInterval = 12
     static let sourceRequestTimeout: TimeInterval = 3
     static let sourceQueueTimeout: TimeInterval = 3
     static let maxNativeRoundsPerAppPage = 3
-    /// Background filling has no UI wait cap. It continues until source
-    /// pages are exhausted or the existing bounded raw pool is full.
-    static let maxBackgroundRetriesPerSourcePage = 2
-    private static let maxPoolItems = 2_000
+    /// Bounded low-priority rounds preserve late source results without the
+    /// previous unbounded native-page crawler.
+    static func backgroundFillRounds(for budget: NOIRResourceBudget) -> Int {
+        // On iPhone XS keep post-paint source work to one bounded round;
+        // subsequent app-page requests open a fresh retry window.
+        budget.isLowMemory ? 1 : 3
+    }
+    static let maxBackgroundFillRounds =
+        backgroundFillRounds(for: NOIRResourceBudget.current)
+    static let maxBackgroundRetriesPerSourcePage = 1
+    static let maxPoolItems = NOIRResourceBudget.current.maxSearchPoolItems
     private static let maxPageOneRounds = 1 + pageOneExpansionRounds
-    private static let memEntries = 10
-    private static let poolEntries = 3
-    // 46 first-page source entries fit; 80 items each bounds the auxiliary
-    // dedupe history to at most 3,840 compact VideoItems.
-    private static let maxCumulativeEntries = 48
-    private static let maxCumulativeItems = 80
+    private static let memEntries = NOIRResourceBudget.current.searchMemoryEntries
+    private static let poolEntries = NOIRResourceBudget.current.searchPoolEntries
+    // Preserve per-source page-1 identities for all 46 configured sites,
+    // but keep each stored source-page contribution modest on 4 GB devices.
+    private static let maxCumulativeEntries = 46
+    private static let maxCumulativeItems = NOIRResourceBudget.current.maxCumulativeItems
 
     let sources: [SourceDef] = buildSources()
 
@@ -1627,7 +1641,7 @@ final class SearchEngine: @unchecked Sendable {
                 let currentItems = lateSourceItemCounts[poolKey] ?? 0
                 let incomingCount = completion.items.count
                 // Bound both retained result payload and completion metadata.
-                if list.count < 256,
+                if list.count < 96,
                    currentItems + incomingCount <= Self.maxRawPoolItems {
                     list.append(completion)
                     lateSourceResults[poolKey] = list
@@ -1738,12 +1752,19 @@ final class SearchEngine: @unchecked Sendable {
             // Parsing is allowed to retain unmatched cards temporarily. They
             // receive Tier-2 source confirmation only if this exact-query page
             // itself contains at least one card with a query-term signal.
-            let parsed = await Task.detached(priority: .userInitiated) {
+            let parseWait = max(0.05, sourceDeadline.timeIntervalSinceNow)
+            guard await searchHTMLParseGate.acquire(timeout: parseWait) else {
+                sawRequestFailure = true
+                continue
+            }
+            let parseTask = Task.detached(priority: .utility) {
                 SearchParser.parse(
                     body: response.body, pageUrl: finalURL, query: query,
                     fallbackRule: s.fallbackRule,
                     allowNoTermEvidence: true)
-            }.value
+            }
+            let parsed = await parseTask.value
+            searchHTMLParseGate.release()
             if Task.isCancelled || isStale(channel, gen) { return .cancelled }
 
             let confirmedPageItems = SearchParser.confirmedQueryPageItems(
@@ -1951,7 +1972,7 @@ final class SearchEngine: @unchecked Sendable {
         } else if let stale = backgroundFillTasks.removeValue(forKey: poolKey) {
             stale.task.cancel()
         }
-        let task = Task { [weak self] in
+        let task = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             await self.backgroundFillLoop(
                 poolKey: poolKey, query: query, channel: channel,
@@ -1968,45 +1989,48 @@ final class SearchEngine: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Background filling is intentionally independent of the UI's 2/3
-    /// blocking-round caps and 12-second wait. It keeps retrying the same
-    /// native page after failures, then advances successful paginated sources.
-    /// The existing raw-pool, per-page and late-result limits bound memory.
+    /// Continue filling a small number of native-page rounds after the UI
+    /// stops waiting. This preserves late-source results without the previous
+    /// unbounded crawler; the raw pool, per-page caps and retry window remain
+    /// hard limits on 4 GB devices.
     private func backgroundFillLoop(poolKey: String, query: String,
                                      channel: String, gen: Int,
                                      initial: PoolEntry) async {
+        guard !Task.isCancelled, !isStale(channel, gen) else { return }
+
         var state = initial
-        // This budget is intentionally local to this background-fill task.
-        // When the user requests another app page, the next fill starts with
-        // a fresh retry window instead of permanently suppressing this host.
         var retryWindow = SearchBackgroundRetryWindow(
             maxAttemptsPerSourcePage: Self.maxBackgroundRetriesPerSourcePage)
 
-        while !Task.isCancelled && !isStale(channel, gen) {
-            guard state.rawItems.count < Self.maxRawPoolItems else { break }
+        for _ in 0..<Self.maxBackgroundFillRounds {
+            guard !Task.isCancelled, !isStale(channel, gen),
+                  state.rawItems.count < Self.maxRawPoolItems else { return }
             let requests = pendingRequests(from: state).filter { request in
                 retryWindow.shouldAttempt(
                     host: request.source.host, page: request.page)
             }
-            guard !requests.isEmpty else { break }
+            guard !requests.isEmpty else { return }
 
             let completed = await fetchRound(
                 query: query, poolKey: poolKey, channel: channel,
-                gen: gen, requests: requests)
-            if Task.isCancelled || isStale(channel, gen) { break }
-            guard !completed.isEmpty else { break }
+                gen: gen, requests: requests, cancelAfter: 4)
+            guard !Task.isCancelled, !isStale(channel, gen) else { return }
 
+            var changed = false
             for completion in completed {
                 retryWindow.record(completion)
                 apply(completion, to: &state)
+                changed = true
             }
-            // Results that finished just as the blocking turn ended may be
-            // replayed through this round. Cursor guards make duplicates safe.
-            for completion in takeLateSourceResults(poolKey) {
+            let late = takeLateSourceResults(poolKey)
+            for completion in late {
+                retryWindow.record(completion)
                 apply(completion, to: &state)
+                changed = true
             }
             rememberPool(poolKey, state)
             state = pool(poolKey) ?? state
+            if !changed { return }
         }
     }
 

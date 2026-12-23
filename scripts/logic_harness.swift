@@ -65,9 +65,30 @@ static func main() async {
 
 // MARK: - Runtime performance contracts
 
-eq("search request concurrency is 24", kMaxConcurrentPageRequests, 24)
-eq("thumbnail request concurrency is isolated", kMaxConcurrentImageRequests, 6)
-eq("progressive first paint deadline", SearchEngine.firstPaintDeadline, 2.5)
+let xsBudget = NOIRResourceBudget.forPhysicalMemory(4 * 1024 * 1024 * 1024)
+let highBudget = NOIRResourceBudget.forPhysicalMemory(8 * 1024 * 1024 * 1024)
+eq("iPhone XS profile detected from 4 GB RAM", xsBudget.isLowMemory, true)
+eq("iPhone XS search concurrency is bounded", xsBudget.maxConcurrentPageRequests, 10)
+eq("iPhone XS thumbnail concurrency is bounded", xsBudget.maxConcurrentImageRequests, 4)
+eq("progressive thumbnail decodes are capped at two", kMaxThumbnailProgressUpdates, 2)
+eq("iPhone XS HTML parser concurrency is bounded", xsBudget.maxConcurrentSearchParses, 2)
+eq("iPhone XS mirror checks are bounded", xsBudget.maxConcurrentMirrorChecks, 3)
+eq("iPhone XS thumbnail cache is 24 MB", xsBudget.thumbnailMemoryBytes, 24 * 1024 * 1024)
+eq("iPhone XS disables speculative thumbnail prefetch to prioritize visible cells", xsBudget.thumbnailPrefetchCount, 0)
+eq("iPhone XS thumbnail disk cache is capped at 80 MB",
+   xsBudget.thumbnailDiskBytes, Int64(80 * 1024 * 1024))
+eq("higher-memory devices retain only two upcoming thumbnail prefetches", highBudget.thumbnailPrefetchCount, 2)
+eq("iPhone XS thumbnail disk files are capped at 120",
+   xsBudget.thumbnailDiskFiles, 120)
+eq("iPhone XS decoded thumbnail cache is capped at 24 MB",
+   xsBudget.thumbnailMemoryBytes, 24 * 1024 * 1024)
+eq("higher-memory device gets higher search concurrency", highBudget.maxConcurrentPageRequests, 12)
+eq("runtime search concurrency follows detected hardware", kMaxConcurrentPageRequests,
+   NOIRResourceBudget.current.maxConcurrentPageRequests)
+eq("runtime thumbnail concurrency follows detected hardware", kMaxConcurrentImageRequests,
+   NOIRResourceBudget.current.maxConcurrentImageRequests)
+eq("iPhone XS progressive first paint deadline",
+   SearchEngine.firstPaintDeadline(for: xsBudget), 1.8)
 eq("app page size", SearchEngine.appPageSize, 60)
 eq("page one native expansions are capped", SearchEngine.pageOneExpansionRounds, 1)
 eq("later page native expansion rounds are capped", SearchEngine.maxNativeRoundsPerAppPage, 3)
@@ -76,10 +97,18 @@ eq("search request timeout", SearchEngine.sourceRequestTimeout, 3)
 eq("search queue wait timeout", SearchEngine.sourceQueueTimeout, 3)
 eq("allpornstream mirror batch has a hard deadline", ApsMirrorFilter.verificationDeadline, 3)
 eq("allpornstream candidate timeout is bounded", ApsMirrorFilter.perItemTimeout, 2.2)
-eq("allpornstream verification concurrency is bounded", ApsMirrorFilter.maxConcurrentVerifications, 8)
-eq("allpornstream verdict cache is bounded", ApsMirrorFilter.maxCachedVerdicts, 240)
-eq("raw search pool has a hard ceiling", SearchEngine.maxRawPoolItems, 2_400)
-eq("source page results are bounded before merge", SearchEngine.maxSourcePageItems, 80)
+eq("allpornstream verification concurrency follows device budget", ApsMirrorFilter.maxConcurrentVerifications, NOIRResourceBudget.current.maxConcurrentMirrorChecks)
+eq("allpornstream verdict cache is bounded", ApsMirrorFilter.maxCachedVerdicts, 120)
+eq("app page size remains 60", SearchEngine.appPageSize, 60)
+eq("iPhone XS raw search pool is bounded", xsBudget.maxSearchRawItems, 600)
+eq("iPhone XS ranked pool is bounded", xsBudget.maxSearchPoolItems, 480)
+eq("background fill is capped to one XS round to protect scroll/playback",
+   SearchEngine.backgroundFillRounds(for: xsBudget), 1)
+eq("higher-memory devices retain three background fill rounds",
+   SearchEngine.backgroundFillRounds(for: highBudget), 3)
+eq("background retry does not exhaust the source lifetime", SearchEngine.maxBackgroundRetriesPerSourcePage, 1)
+eq("source page results are bounded before merge", SearchEngine.maxSourcePageItems,
+   NOIRResourceBudget.current.maxSourcePageItems)
 
 let testGate = AsyncGate(3)
 let gateCounter = GateTestCounter()
@@ -398,7 +427,8 @@ eq("duration in text", parseDuration("HD 08:20 views"), 500)
 // MARK: - Sources (sources_test.dart + pagination_test.dart)
 
 eq("app page size remains 60", SearchEngine.appPageSize, 60)
-eq("first paint remains progressive", SearchEngine.firstPaintDeadline, 2.5)
+eq("first paint remains fast on iPhone XS",
+   SearchEngine.firstPaintDeadline(for: xsBudget), 1.8)
 eq("page 1 has two blocking rounds maximum", 1 + SearchEngine.pageOneExpansionRounds, 2)
 eq("later app pages have three blocking rounds maximum",
    SearchEngine.maxNativeRoundsPerAppPage, 3)

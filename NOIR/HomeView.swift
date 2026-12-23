@@ -17,6 +17,19 @@ struct HomeView: View {
     @State private var scrollOffset: CGFloat = 0
     @State private var loadTask: Task<Void, Never>?
 
+    /// Bound retained Home pages on low-memory phones; the source pager can
+    /// reconstruct an evicted page while preserving its committed prefix.
+    private func rememberPage(_ items: [VideoItem], number: Int) {
+        pageCache[number] = items
+        while pageCache.count > 3 {
+            let removable = pageCache.keys.filter { $0 != 1 && $0 != number }
+                .sorted().first ?? pageCache.keys.filter { $0 != number }.sorted().first
+            guard let removable else { break }
+            pageCache.removeValue(forKey: removable)
+            donePages.remove(removable)
+        }
+    }
+
     @ObservedObject private var store = Store.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.noirTabActive) private var tabActive
@@ -178,7 +191,7 @@ struct HomeView: View {
                 if Task.isCancelled { return }
                 videos = list
                 loading = false
-                pageCache[targetPage] = list
+                rememberPage(list, number: targetPage)
             }
             if !Task.isCancelled {
                 donePages.insert(targetPage)
