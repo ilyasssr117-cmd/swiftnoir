@@ -1,0 +1,656 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+// Port of net.dart. No cooldowns exist in Dart: the controls are the
+// 10-wide page gate, per-request timeouts, the scoped cookie jar and
+// the probe cache/flight dedupe. All preserved here.
+
+let kUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
+    + "Mobile/15E148 Safari/604.1"
+
+/// Desktop UA for sources that serve fewer cards to mobile.
+let kDesktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+/// Structured internal diagnostics (never shown in UI, source names
+/// never displayed): stage + error category + HTTP status only.
+/// URLs, cookies and tokens are never recorded.
+enum Diag {
+    private static let lock = NSLock()
+    private static var _log: [String] = []
+    static var log: [String] { lock.lock(); defer { lock.unlock() }; return _log }
+    static func note(_ stage: String, _ error: Any, status: Int? = nil) {
+        let kind = String(describing: type(of: error))
+        lock.lock()
+        _log.append("\(stage) \(kind)\(status.map { " http=\($0)" } ?? "")")
+        if _log.count > 100 { _log.removeFirst() }
+        lock.unlock()
+    }
+    static func clearForTest() { lock.lock(); _log = []; lock.unlock() }
+}
+
+/// Instrumentation: how many real network requests left the app, by kind.
+enum NetStats {
+    private static let lock = NSLock()
+    private static var _pageGets = 0
+    private static var _probes = 0
+    static var pageGets: Int { lock.lock(); defer { lock.unlock() }; return _pageGets }
+    static var probes: Int { lock.lock(); defer { lock.unlock() }; return _probes }
+    static func incPageGets() { lock.lock(); _pageGets += 1; lock.unlock() }
+    static func incProbes() { lock.lock(); _probes += 1; lock.unlock() }
+    static func reset() { lock.lock(); _pageGets = 0; _probes = 0; lock.unlock() }
+}
+
+// MARK: - Scoped cookie jar (RFC 6265 subset, as in Dart)
+//
+// Many CDNs bind the stream URL to the session cookie set by the
+// search/watch page. Capture Set-Cookie and replay it ONLY inside its
+// declared scope: Domain (host-only when absent; a Domain attribute
+// that does not domain-match the origin is rejected), Path, Secure
+// (https only) and Expires/Max-Age. A cookie set by a subdomain is
+// never sent to its parent unless its Domain attribute says so.
+// URLSession's own cookie storage is disabled; this jar is the only one.
+
+private struct JarCookie {
+    let name: String
+    let value: String
+    let domain: String
+    let hostOnly: Bool
+    let path: String
+    let secure: Bool
+    let expires: Date?
+    var expired: Bool { expires.map { $0 <= Date() } ?? false }
+}
+
+private let jarLock = NSLock()
+private var jar: [JarCookie] = []
+
+private func domainMatches(_ host: String, _ domain: String) -> Bool {
+    host == domain || host.hasSuffix(".\(domain)")
+}
+
+private func pathMatches(_ requestPath: String, _ cookiePath: String) -> Bool {
+    let p = requestPath.isEmpty ? "/" : requestPath
+    if p == cookiePath { return true }
+    if !p.hasPrefix(cookiePath) { return false }
+    let idx = p.index(p.startIndex, offsetBy: cookiePath.count)
+    return cookiePath.hasSuffix("/") || p[idx] == "/"
+}
+
+private func defaultCookiePath(_ uriPath: String) -> String {
+    if !uriPath.hasPrefix("/") { return "/" }
+    guard let i = uriPath.lastIndex(of: "/"), i > uriPath.startIndex else { return "/" }
+    return String(uriPath[..<i])
+}
+
+private func captureCookies(url: String, respHeaders: [String: String]) {
+    guard let raw = respHeaders["set-cookie"], !raw.isEmpty,
+          let comp = URLComponents(string: url), let host0 = comp.host,
+          !host0.isEmpty else { return }
+    let originHost = host0.lowercased()
+    // Joined header: cookies are separated by a comma that precedes a
+    // token followed by '='; the comma inside Expires= does not.
+    let parts = rxSplit(#",\s*(?=[A-Za-z0-9_\-\.]+=)"#, raw)
+    jarLock.lock()
+    defer { jarLock.unlock() }
+    for part in parts {
+        let segs = part.split(separator: ";", omittingEmptySubsequences: false)
+            .map(String.init)
+        guard let first0 = segs.first else { continue }
+        let first = first0.trimmingCharacters(in: .whitespaces)
+        guard let eq = first.firstIndex(of: "="), eq > first.startIndex else { continue }
+        let name = String(first[..<eq]).trimmingCharacters(in: .whitespaces)
+        let value = String(first[first.index(after: eq)...])
+            .trimmingCharacters(in: .whitespaces)
+        var domain = originHost
+        var hostOnly = true
+        var path = defaultCookiePath(comp.path)
+        var secure = false
+        var expires: Date?
+        var reject = false
+        for seg in segs.dropFirst() {
+            let a = seg.trimmingCharacters(in: .whitespaces)
+            let i = a.firstIndex(of: "=")
+            let k = (i.map { String(a[..<$0]) } ?? a)
+                .trimmingCharacters(in: .whitespaces).lowercased()
+            let v = i.map { String(a[a.index(after: $0)...]) }
+                .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+            switch k {
+            case "domain":
+                var d = v.lowercased()
+                if d.hasPrefix(".") { d = String(d.dropFirst()) }
+                if d.isEmpty || !domainMatches(originHost, d) {
+                    reject = true
+                } else {
+                    domain = d
+                    hostOnly = false
+                }
+            case "path":
+                if v.hasPrefix("/") { path = v }
+            case "secure":
+                secure = true
+            case "max-age":
+                if let secs = Int(v) {
+                    expires = Date().addingTimeInterval(TimeInterval(secs))
+                }
+            case "expires":
+                if expires == nil { expires = parseHttpDate(v) }
+            default:
+                break
+            }
+        }
+        if reject { continue }
+        jar.removeAll { $0.name == name && $0.domain == domain && $0.path == path }
+        let cookie = JarCookie(name: name, value: value, domain: domain,
+                               hostOnly: hostOnly, path: path, secure: secure,
+                               expires: expires)
+        if !cookie.expired { jar.append(cookie) }
+    }
+}
+
+private func parseHttpDate(_ v: String) -> Date? {
+    let fmts = ["EEE, dd MMM yyyy HH:mm:ss zzz",
+                "EEEE, dd-MMM-yy HH:mm:ss zzz",
+                "EEE MMM d HH:mm:ss yyyy"]
+    for f in fmts {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(secondsFromGMT: 0)
+        df.dateFormat = f
+        if let d = df.date(from: v) { return d }
+    }
+    return nil
+}
+
+/// Split by regex (Dart String.split(RegExp)).
+func rxSplit(_ pattern: String, _ s: String) -> [String] {
+    guard let re = try? NSRegularExpression(pattern: pattern) else { return [s] }
+    let ns = s as NSString
+    var out: [String] = []
+    var last = 0
+    for m in re.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+        out.append(ns.substring(with: NSRange(location: last,
+                                              length: m.range.location - last)))
+        last = m.range.location + m.range.length
+    }
+    out.append(ns.substring(from: last))
+    return out
+}
+
+/// Test seam: seed the jar as if [url] had sent Set-Cookie.
+func storeCookiesForTest(_ url: String, _ setCookie: String) {
+    captureCookies(url: url, respHeaders: ["set-cookie": setCookie])
+}
+
+/// Test seam: empty the jar between cases.
+func clearCookiesForTest() { jarLock.lock(); jar = []; jarLock.unlock() }
+
+func cookieHeaderFor(_ url: String) -> String? {
+    guard let comp = URLComponents(string: url), let host0 = comp.host,
+          !host0.isEmpty else { return nil }
+    let host = host0.lowercased()
+    jarLock.lock()
+    jar.removeAll { $0.expired }
+    // Longer paths first so a more specific cookie wins a name clash.
+    let sorted = jar.sorted { $0.path.count > $1.path.count }
+    jarLock.unlock()
+    var pairs: [(String, String)] = []
+    var seen = Set<String>()
+    for c in sorted {
+        let hostOk = c.hostOnly ? host == c.domain : domainMatches(host, c.domain)
+        if !hostOk { continue }
+        if c.secure && (comp.scheme?.lowercased() ?? "") != "https" { continue }
+        if !pathMatches(comp.path, c.path) { continue }
+        if seen.insert(c.name).inserted { pairs.append((c.name, c.value)) }
+    }
+    if pairs.isEmpty { return nil }
+    return pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "; ")
+}
+
+/// Referer is ALWAYS sent. Cookies are scoped to [forUrl] only,
+/// unless [sessionCookies] is set: stream CDNs demand the watch
+/// page's own session cookies on a different CDN host, so
+/// playback/download/probe opt in explicitly for the page that
+/// issued the stream URL. Nothing else merges jars.
+func netHeaders(_ referer: String, forUrl: String? = nil,
+                desktopUa: Bool = false,
+                sessionCookies: Bool = false) -> [String: String] {
+    let forCookies = forUrl.flatMap { cookieHeaderFor($0) }
+    let refCookies = sessionCookies ? cookieHeaderFor(referer) : nil
+    var jars: [String] = []
+    if let forCookies, !jars.contains(forCookies) { jars.append(forCookies) }
+    if let refCookies, !jars.contains(refCookies) { jars.append(refCookies) }
+    var h: [String: String] = [
+        "User-Agent": desktopUa ? kDesktopUA : kUA,
+        "Referer": referer.isEmpty ? "https://www.google.com/" : referer,
+        "Accept": "text/html,application/xhtml+xml,application/json,*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+    ]
+    // Origin alongside Referer; the KVS tube family expects it on get_file.
+    if let origin = originOf(referer) { h["Origin"] = origin }
+    if !jars.isEmpty { h["Cookie"] = jars.joined(separator: "; ") }
+    return h
+}
+
+// MARK: - Gate (limits simultaneous page loads to 10)
+
+final class AsyncGate: @unchecked Sendable {
+    private let max: Int
+    private var active = 0
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private let lock = NSLock()
+    init(_ max: Int) { self.max = max }
+
+    func acquire() async {
+        lock.lock()
+        if active < max {
+            active += 1
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            // Re-check under lock: a release may have raced us.
+            if active < max && waiting.isEmpty {
+                active += 1
+                lock.unlock()
+                c.resume()
+            } else {
+                waiting.append(c)
+                lock.unlock()
+            }
+        }
+    }
+
+    func release() {
+        lock.lock()
+        if waiting.isEmpty {
+            active -= 1
+            lock.unlock()
+        } else {
+            let c = waiting.removeFirst() // slot handed over
+            lock.unlock()
+            c.resume()
+        }
+    }
+}
+
+private let pageGate = AsyncGate(10)
+
+/// Thumbnails get their OWN gate: in Dart, CachedNetworkImage
+/// fetches outside the page gate entirely, so a grid of posters
+/// never starves (or is starved by) the 46-source search. 12 wide
+/// bounds socket/CPU pressure without touching search slots. The
+/// two gates are never held together, so no lock ordering exists.
+private let imageGate = AsyncGate(12)
+
+/// Largest page body we read.
+let kMaxBody = 1500 * 1024
+/// Hard cap for one binary response (AES segment / manifest / key).
+let kMaxSegmentBytes = 16 * 1024 * 1024
+
+// MARK: - Streaming fetch with byte cap
+
+private struct RawResponse {
+    let status: Int
+    let headers: [String: String] // lowercased keys
+    let data: Data
+    let finalUrl: String
+    let oversize: Bool
+}
+
+private final class FetchDelegate: NSObject, URLSessionDataDelegate,
+    @unchecked Sendable {
+    private let cap: Int
+    private var data = Data()
+    private var status = 0
+    private var headers: [String: String] = [:]
+    private var finalUrl = ""
+    private var oversize = false
+    private var finished = false
+    private var continuation: CheckedContinuation<RawResponse?, Never>?
+    private let lock = NSLock()
+
+    init(cap: Int) { self.cap = cap }
+
+    func run(session: URLSession, request: URLRequest) async -> RawResponse? {
+        await withCheckedContinuation { c in
+            lock.lock()
+            continuation = c
+            lock.unlock()
+            session.dataTask(with: request).resume()
+        }
+    }
+
+    private func finish(_ value: RawResponse?) {
+        lock.lock()
+        if finished { lock.unlock(); return }
+        finished = true
+        let c = continuation
+        continuation = nil
+        lock.unlock()
+        c?.resume(returning: value)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse {
+            status = http.statusCode
+            finalUrl = http.url?.absoluteString ?? ""
+            for (k, v) in http.allHeaderFields {
+                headers[String(describing: k).lowercased()] = String(describing: v)
+            }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive chunk: Data) {
+        lock.lock()
+        if data.count < cap {
+            data.append(chunk.prefix(cap - data.count))
+        }
+        if data.count >= cap {
+            // Dart: get() breaks and uses the capped prefix; getBytes()
+            // fails oversize. Caller decides via `oversize` + exact cap:
+            // mark oversize only when more bytes actually arrived.
+            if chunk.count > 0 && data.count == cap { oversize = true }
+            lock.unlock()
+            dataTask.cancel()
+            finish(RawResponse(status: status, headers: headers, data: data,
+                               finalUrl: finalUrl, oversize: oversize))
+            return
+        }
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if error != nil && status == 0 {
+            finish(nil)
+        } else {
+            finish(RawResponse(status: status, headers: headers, data: data,
+                               finalUrl: finalUrl, oversize: false))
+        }
+    }
+}
+
+private func makeSession(delegate: FetchDelegate) -> URLSession {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.httpCookieStorage = nil
+    cfg.httpShouldSetCookies = false
+    cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+    cfg.urlCache = nil
+    return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+}
+
+private func rawFetch(_ request: URLRequest, cap: Int) async -> RawResponse? {
+    let delegate = FetchDelegate(cap: cap)
+    let session = makeSession(delegate: delegate)
+    let r = await delegate.run(session: session, request: request)
+    session.finishTasksAndInvalidate()
+    return r
+}
+
+// MARK: - Net
+
+enum Net {
+    static func headers(_ referer: String, forUrl: String? = nil,
+                        desktopUa: Bool = false,
+                        sessionCookies: Bool = false) -> [String: String] {
+        netHeaders(referer, forUrl: forUrl, desktopUa: desktopUa,
+                   sessionCookies: sessionCookies)
+    }
+
+    static func get(_ url: String, referer: String = "",
+                    timeout: TimeInterval = 6,
+                    maxBytes: Int = kMaxBody,
+                    cancelled: (() -> Bool)? = nil,
+                    desktopUa: Bool = false,
+                    extraHeaders: [String: String] = [:])
+        async -> (status: Int, body: String, finalUrl: String)? {
+        await pageGate.acquire()
+        defer { pageGate.release() }
+        if cancelled?() == true { return nil }
+        guard let u = URL(string: url) else { return nil }
+        NetStats.incPageGets()
+        var req = URLRequest(url: u)
+        req.timeoutInterval = timeout
+        var h = netHeaders(referer.isEmpty ? url : referer, forUrl: url,
+                           desktopUa: desktopUa)
+        for (k, v) in extraHeaders { h[k] = v }
+        for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
+        guard let r = await rawFetch(req, cap: maxBytes) else {
+            Diag.note("net.get", URLError(.unknown))
+            return nil
+        }
+        captureCookies(url: url, respHeaders: r.headers)
+        if r.status < 200 || r.status >= 400 { return nil }
+        let body = String(decoding: r.data, as: UTF8.self) // allowMalformed
+        return (r.status, body, r.finalUrl.isEmpty ? url : r.finalUrl)
+    }
+
+    /// POST a JSON body (per-site player APIs). Same gate, cookie jar
+    /// and referer rules as get.
+    static func postJson(_ url: String, _ body: [String: Any],
+                         referer: String = "",
+                         extraHeaders: [String: String] = [:],
+                         timeout: TimeInterval = 10)
+        async -> (status: Int, body: String, finalUrl: String)? {
+        await pageGate.acquire()
+        defer { pageGate.release() }
+        guard let u = URL(string: url),
+              let payload = try? JSONSerialization.data(withJSONObject: body)
+        else { return nil }
+        NetStats.incPageGets()
+        var req = URLRequest(url: u)
+        req.httpMethod = "POST"
+        req.httpBody = payload
+        req.timeoutInterval = timeout
+        var h = netHeaders(referer.isEmpty ? url : referer, forUrl: url)
+        h["Content-Type"] = "application/json"
+        for (k, v) in extraHeaders { h[k] = v }
+        for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
+        guard let r = await rawFetch(req, cap: kMaxBody) else {
+            Diag.note("net.get", URLError(.unknown))
+            return nil
+        }
+        captureCookies(url: url, respHeaders: r.headers)
+        if r.status < 200 || r.status >= 400 { return nil }
+        return (r.status, String(decoding: r.data, as: UTF8.self),
+                r.finalUrl.isEmpty ? url : r.finalUrl)
+    }
+
+    /// Raw-bytes GET for binary player APIs (AES key/manifest,
+    /// encrypted segments). Nil on non-2xx/3xx, error, or oversize.
+    /// Page gate: player traffic shares the search budget.
+    static func getBytes(_ url: String, referer: String = "",
+                         timeout: TimeInterval = 15,
+                         extraHeaders: [String: String] = [:],
+                         maxBytes: Int = kMaxSegmentBytes) async -> Data? {
+        await getBytes(url, referer: referer, timeout: timeout,
+                       extraHeaders: extraHeaders, maxBytes: maxBytes,
+                       gate: pageGate)
+    }
+
+    /// Thumbnail GET on the separate image gate (see imageGate).
+    /// Headers/cookies/referer identical to getBytes — Dart's
+    /// CachedNetworkImage sends headers(referer, forUrl: thumb),
+    /// which is exactly netHeaders below.
+    static func getImageBytes(_ url: String, referer: String = "",
+                              timeout: TimeInterval = 15,
+                              maxBytes: Int = 8 * 1024 * 1024) async -> Data? {
+        await getBytes(url, referer: referer, timeout: timeout,
+                       maxBytes: maxBytes, gate: imageGate)
+    }
+
+    private static func getBytes(_ url: String, referer: String,
+                                 timeout: TimeInterval,
+                                 extraHeaders: [String: String] = [:],
+                                 maxBytes: Int,
+                                 gate: AsyncGate) async -> Data? {
+        await gate.acquire()
+        defer { gate.release() }
+        guard let u = URL(string: url) else { return nil }
+        NetStats.incPageGets()
+        var req = URLRequest(url: u)
+        req.timeoutInterval = timeout
+        var h = netHeaders(referer.isEmpty ? url : referer, forUrl: url)
+        for (k, v) in extraHeaders { h[k] = v }
+        for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
+        // cap+1 so an exactly-maxBytes body is not flagged oversize
+        // (Dart fails only when length > maxBytes).
+        guard let r = await rawFetch(req, cap: maxBytes + 1) else {
+            Diag.note("net.get", URLError(.unknown))
+            return nil
+        }
+        captureCookies(url: url, respHeaders: r.headers)
+        if r.status < 200 || r.status >= 400 { return nil }
+        if r.data.count > maxBytes {
+            Diag.note("net.getBytes.oversize",
+                      NSError(domain: "net", code: 1), status: r.status)
+            return nil
+        }
+        return r.data
+    }
+
+    // MARK: Probe
+
+    typealias ProbeResult = (ok: Bool, type: String, bytes: Int, head: [UInt8])
+
+    private static let probeLock = NSLock()
+    private static var probeCache: [String: ProbeResult] = [:]
+    private static var probeCacheOrder: [String] = []
+    private static var probeFlight: [String: (gen: Int, task: Task<ProbeResult, Never>)] = [:]
+    private static var probeGen = 0
+
+    /// Invalidate cached AND in-flight probes: a Retry after expiry
+    /// must not join a probe started before invalidation, and that
+    /// probe's verdict must not repopulate the cache afterwards.
+    static func clearProbeCache() {
+        probeLock.lock()
+        probeGen += 1
+        probeCache = [:]
+        probeCacheOrder = []
+        probeFlight = [:]
+        probeLock.unlock()
+    }
+
+    static func probe(url: String, referer: String) async -> ProbeResult {
+        await probe(url, referer)
+    }
+
+    /// Validate a stream URL without downloading it: one 512-byte
+    /// Range GET (enough for ftyp/#EXTM3U, image magics, TS sync at
+    /// 0/188/376). Results cached, in-flight deduped: the same stream
+    /// URL is never re-requested by probing.
+    static func probe(_ url: String, _ referer: String) async -> ProbeResult {
+        probeLock.lock()
+        if let hit = probeCache[url] {
+            probeLock.unlock()
+            return hit
+        }
+        if let flight = probeFlight[url] {
+            probeLock.unlock()
+            return await flight.task.value
+        }
+        let gen = probeGen
+        let task = Task<ProbeResult, Never> {
+            let r = await probeOnce(url, referer)
+            probeLock.lock()
+            if gen == probeGen {
+                if probeCache[url] == nil { probeCacheOrder.append(url) }
+                probeCache[url] = r
+                while probeCache.count > 200, let first = probeCacheOrder.first {
+                    probeCacheOrder.removeFirst()
+                    probeCache.removeValue(forKey: first)
+                }
+            }
+            if probeFlight[url]?.gen == gen {
+                probeFlight.removeValue(forKey: url)
+            }
+            probeLock.unlock()
+            return r
+        }
+        probeFlight[url] = (gen, task)
+        probeLock.unlock()
+        return await task.value
+    }
+
+    private static func probeOnce(_ url: String, _ referer: String) async -> ProbeResult {
+        NetStats.incProbes()
+        guard let u = URL(string: url) else { return (false, "", 0, []) }
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 3
+        var h = netHeaders(referer, forUrl: url, sessionCookies: true)
+        h["Range"] = "bytes=0-511"
+        for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
+        guard let r = await rawFetch(req, cap: 512) else { return (false, "", 0, []) }
+        captureCookies(url: url, respHeaders: r.headers)
+        let type = (r.headers["content-type"] ?? "").lowercased()
+        if r.status == 403 || r.status == 404 || r.status == 410 {
+            return (false, type, 0, [])
+        }
+        var total = 0
+        if let m = rxFirst(#"/(\d+)"#, r.headers["content-range"] ?? ""),
+           let v = Int(m[1] ?? "") {
+            total = v
+        }
+        if total == 0 { total = Int(r.headers["content-length"] ?? "") ?? 0 }
+        let head = [UInt8](r.data.prefix(512))
+        let ok = (r.status == 200 || r.status == 206)
+            && !type.hasPrefix("image/")
+            && !hasImageMagic(head)
+            && (isVideoType(type, url) || hasVideoMagic(head))
+        return (ok, type, total, head)
+    }
+}
+
+/// Dart top-level names.
+func clearProbeCache() { Net.clearProbeCache() }
+func probe(_ url: String, _ referer: String) async -> Net.ProbeResult {
+    await Net.probe(url, referer)
+}
+
+private func isVideoType(_ type: String, _ url: String) -> Bool {
+    if type.contains("video/") || type.contains("mpegurl")
+        || type.contains("octet-stream") {
+        return true
+    }
+    // Some CDNs serve mp4 as text/plain; trust the extension then.
+    if (type.isEmpty || type.contains("text/plain"))
+        && rxHas(#"\.(mp4|m3u8|webm)(\?|$)"#, url.lowercased()) {
+        return true
+    }
+    return false
+}
+
+/// Image magics (GIF/PNG/JPEG/WebP): placeholder/poster bodies that
+/// must never probe as video. GIF starts 'GIF8' — its 'G' is 0x47,
+/// the MPEG-TS sync byte, which false-accepted placeholders.
+func hasImageMagic(_ head: [UInt8]) -> Bool {
+    if head.count >= 4 && Array(head[0..<4]) == Array("GIF8".utf8) { return true }
+    if head.count >= 4 && head[0] == 0x89 && head[1] == 0x50
+        && head[2] == 0x4E && head[3] == 0x47 { return true } // PNG
+    if head.count >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
+        return true // JPEG
+    }
+    if head.count >= 12 && Array(head[0..<4]) == Array("RIFF".utf8)
+        && Array(head[8..<12]) == Array("WEBP".utf8) { return true }
+    return false
+}
+
+/// Magic bytes: mp4/mov 'ftyp' box at offset 4, HLS '#EXTM3U', or
+/// MPEG-TS sync 0x47 at 0 AND 188 AND 376 (a lone first 0x47 also
+/// matches 'G' of GIF/text bodies).
+func hasVideoMagic(_ head: [UInt8]) -> Bool {
+    if head.count >= 8 && Array(head[4..<8]) == Array("ftyp".utf8) { return true }
+    if head.count >= 7 && Array(head[0..<7]) == Array("#EXTM3U".utf8) { return true }
+    return head.count > 376 && head[0] == 0x47 && head[188] == 0x47
+        && head[376] == 0x47
+}

@@ -1,0 +1,293 @@
+import SwiftUI
+
+// Settings tab — port of settings.dart. Grouped list: Appearance,
+// Playback, Storage & Data, wordmark footer. Pickers are iOS action
+// sheets; clears confirm via action sheet (Clear Cache does not).
+
+struct SettingsView: View {
+    @Binding var dockMinimized: Bool
+
+    @State private var scrollOffset: CGFloat = 0
+    @State private var cacheSize: Int?
+    @State private var picker: PickerKind?
+    @State private var confirm: ConfirmKind?
+
+    @ObservedObject private var store = Store.shared
+    @Environment(\.colorScheme) private var colorScheme
+
+    private enum PickerKind { case appearance, autoplay, quality, speed }
+    private enum ConfirmKind { case searches, history, favorites }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            ScrollView {
+                VStack(spacing: 0) {
+                    group("Appearance") {
+                        row(icon: "circle.lefthalf.filled",
+                            title: "Appearance",
+                            subtitle: "System, Dark or Light",
+                            value: cap(store.themeMode)) {
+                            picker = .appearance
+                        }
+                        .noirPicker(
+                            isPresented: pickerBinding(.appearance),
+                            title: "Appearance",
+                            options: [("system", "System"), ("dark", "Dark"),
+                                      ("light", "Light")],
+                            selected: store.themeMode) { store.setThemeMode($0) }
+                    }
+                    group("Playback") {
+                        // One control for the two overlapping autoplay
+                        // toggles: they were never independent choices.
+                        row(icon: "play.fill",
+                            title: "Autoplay",
+                            subtitle: "When a video opens",
+                            value: !store.autoplay ? "Off"
+                                : (store.autoplayNext ? "On + Next" : "On")) {
+                            picker = .autoplay
+                        }
+                        .noirPicker(
+                            isPresented: pickerBinding(.autoplay),
+                            title: "Autoplay",
+                            options: [("off", "Off"), ("on", "Play on open"),
+                                      ("next", "Play on open + next")],
+                            selected: !store.autoplay ? "off"
+                                : (store.autoplayNext ? "next" : "on")) { v in
+                            store.setAutoplay(v != "off")
+                            store.setAutoplayNext(v == "next")
+                        }
+                        divider
+                        row(icon: "slider.horizontal.3",
+                            title: "Quality",
+                            subtitle: "Preferred stream quality",
+                            value: cap(store.quality)) {
+                            picker = .quality
+                        }
+                        .noirPicker(
+                            isPresented: pickerBinding(.quality),
+                            title: "Quality",
+                            options: [("auto", "Auto"), ("high", "High"),
+                                      ("low", "Low")],
+                            selected: store.quality) { store.setQuality($0) }
+                        divider
+                        row(icon: "speedometer",
+                            title: "Speed",
+                            subtitle: "Default playback speed",
+                            value: speedLabel(store.speed)) {
+                            picker = .speed
+                        }
+                        .noirPicker(
+                            isPresented: pickerBinding(.speed), title: "Speed",
+                            options: [(0.5, "0.5x"), (0.75, "0.75x"), (1.0, "1x"),
+                                      (1.25, "1.25x"), (1.5, "1.5x"), (2.0, "2x")],
+                            selected: store.speed) { store.setSpeed($0) }
+                        divider
+                        row(icon: "waveform",
+                            title: "Haptics",
+                            subtitle: "Vibrate on taps",
+                            onTap: { store.setHaptics(!store.haptics) }) {
+                            Toggle("", isOn: Binding(
+                                get: { store.haptics },
+                                set: { v in
+                                    store.setHaptics(v)
+                                    if v { Haptics.play(.medium) }
+                                }))
+                                .labelsHidden()
+                                .tint(N.red)
+                        }
+                    }
+                    group("Storage & Data") {
+                        row(icon: "trash",
+                            title: "Clear Cache",
+                            subtitle: "Images and saved lists",
+                            destructive: true,
+                            onTap: clearCache) {
+                            Text(cacheSize.map(formatCacheSize) ?? "")
+                                .font(.system(size: 15))
+                                .foregroundColor(N.sub)
+                        }
+                        divider
+                        row(icon: "magnifyingglass",
+                            title: "Clear Search History",
+                            subtitle: "Recent searches on this device",
+                            value: "\(store.searches.count)",
+                            destructive: true) {
+                            confirm = .searches
+                        }
+                        divider
+                        row(icon: "clock",
+                            title: "Clear Watch History",
+                            subtitle: "Videos you opened",
+                            value: "\(store.history.count)",
+                            destructive: true) {
+                            confirm = .history
+                        }
+                        divider
+                        row(icon: "heart",
+                            title: "Clear Favorites",
+                            subtitle: "Saved favorite videos",
+                            value: "\(store.favorites.count)",
+                            destructive: true) {
+                            confirm = .favorites
+                        }
+                    }
+                    Spacer().frame(height: 4)
+                    Wordmark(mark: 28)
+                    Spacer().frame(height: 6)
+                    Text("Version 1.0.0")
+                        .font(N.caption)
+                        .lineSpacing(N.captionLineSpacing)
+                        .foregroundColor(N.sub)
+                    Spacer().frame(height: 40)
+                }
+                .padding(.horizontal, Layout.margin)
+                .padding(.top, navBarRestingHeight + 8)
+                .padding(.bottom, Layout.dockInset)
+                .scrollOffsetMarker()
+            }
+            .noirScrollTracking(offset: $scrollOffset, minimized: $dockMinimized)
+            NavBar(title: "Settings", grouped: true, shrink: scrollOffset / 10)
+        }
+        .background(N.groupBg.ignoresSafeArea())
+        .ignoresSafeArea(edges: .top)
+        .toolbar(.hidden, for: .navigationBar)
+        .task { cacheSize = await cacheSizeBytes() }
+        .confirmationDialog(confirmTitle, isPresented: Binding(
+            get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
+            titleVisibility: .visible) {
+            Button("Clear", role: .destructive) {
+                switch confirm {
+                case .searches: store.clearSearches()
+                case .history: store.clearHistory()
+                case .favorites: store.clearFavorites()
+                case nil: break
+                }
+                confirm = nil
+            }
+            Button("Cancel", role: .cancel) { confirm = nil }
+        }
+    }
+
+    private var confirmTitle: String {
+        switch confirm {
+        case .searches: return "Clear search history?"
+        case .history: return "Clear watch history?"
+        case .favorites: return "Clear favorites?"
+        case nil: return ""
+        }
+    }
+
+    private func pickerBinding(_ kind: PickerKind) -> Binding<Bool> {
+        Binding(get: { picker == kind },
+                set: { if !$0 && picker == kind { picker = nil } })
+    }
+
+    private func clearCache() {
+        Task {
+            await SearchEngine.shared.clearCache()
+            await clearAllCaches()
+            cacheSize = await cacheSizeBytes()
+            toast("Cache cleared", aboveDock: true)
+        }
+    }
+
+    private func cap(_ s: String) -> String {
+        s.isEmpty ? s : s.prefix(1).uppercased() + s.dropFirst()
+    }
+
+    /// Dart `'${store.speed}x'`: 1.0 → "1.0x", 1.25 → "1.25x".
+    private func speedLabel(_ speed: Double) -> String {
+        "\(speed)x"
+    }
+
+    // MARK: - Group / row (settings.dart `_Group` / `_Row`)
+
+    private var divider: some View {
+        Rectangle()
+            .fill(N.line)
+            .frame(height: 0.5)
+            .padding(.leading, 58)
+    }
+
+    private func group<Content: View>(_ title: String,
+                                      @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title.uppercased())
+                .font(.system(size: 12, weight: .semibold))
+                .tracking(0.8)
+                .foregroundColor(N.sub)
+                .padding(.leading, 6)
+                .padding(.bottom, 7)
+            VStack(spacing: 0) { content() }
+                .background(N.surface)
+                .overlay {
+                    RoundedRectangle(cornerRadius: Radii.card, style: .continuous)
+                        .strokeBorder(N.line, lineWidth: 0.5)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: Radii.card,
+                                            style: .continuous))
+        }
+        .padding(.bottom, 18)
+    }
+
+    private func row(icon: String, title: String, subtitle: String? = nil,
+                     value: String? = nil, destructive: Bool = false,
+                     onTap: @escaping () -> Void) -> some View {
+        row(icon: icon, title: title, subtitle: subtitle, value: value,
+            destructive: destructive, onTap: onTap) {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(N.faint)
+        }
+    }
+
+    /// Tinted glyph tile, title (+ subtitle), value, accessory.
+    /// Red is reserved for destructive rows; everything else is
+    /// black/white/grey. (In Dart the destructive flag only documents
+    /// intent — tile/glyph stay red either way.)
+    private func row<Trailing: View>(
+        icon: String, title: String, subtitle: String? = nil,
+        value: String? = nil, destructive: Bool = false,
+        onTap: @escaping () -> Void,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        Pressable(pressedScale: 1, haptic: .selection,
+                  semanticLabel: title, onTap: onTap) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 17))
+                    .foregroundColor(N.red)
+                    .frame(width: 29, height: 29)
+                    .background(N.red.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 8,
+                                                style: .continuous))
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(title)
+                        .font(N.label)
+                        .lineSpacing(N.labelLineSpacing)
+                        .foregroundColor(N.text)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(N.caption)
+                            .lineSpacing(N.captionLineSpacing)
+                            .foregroundColor(N.sub)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                Spacer(minLength: 0)
+                if let value {
+                    Text(value)
+                        .font(.system(size: 15))
+                        .foregroundColor(N.sub)
+                    Spacer().frame(width: 6)
+                }
+                trailing()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+    }
+}
+

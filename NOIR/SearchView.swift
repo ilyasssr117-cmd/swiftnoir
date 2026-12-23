@@ -1,0 +1,319 @@
+import SwiftUI
+
+// Search tab — port of search_page.dart. Live results as you type
+// (700ms debounce, 3-letter minimum), recent searches with prefix
+// suggestions, numbered pagination with visited pages cached exactly.
+
+struct SearchView: View {
+    @Binding var dockMinimized: Bool
+
+    private static let minLength = 3
+
+    @State private var text = ""
+    @FocusState private var focused: Bool
+    @State private var videos: [VideoItem] = []
+    @State private var loading = false
+    @State private var searched = false
+    @State private var page = 1
+    @State private var maxPage = 1
+    @State private var query = ""
+    @State private var pageCache: [Int: [VideoItem]] = [:]
+    @State private var donePages: Set<Int> = []
+    @State private var scrollOffset: CGFloat = 0
+    @State private var loadTask: Task<Void, Never>?
+    @State private var debounceTask: Task<Void, Never>?
+
+    @ObservedObject private var store = Store.shared
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        Color.clear.frame(height: 0).id("searchTop")
+                        field
+                            .padding(.horizontal, Layout.margin)
+                            .padding(.vertical, 8)
+                        content(proxy: proxy)
+                    }
+                    .padding(.top, navBarRestingHeight)
+                    .scrollOffsetMarker()
+                }
+                .scrollDismissesKeyboard(.immediately)
+                .noirScrollTracking(offset: $scrollOffset,
+                                    minimized: $dockMinimized)
+            }
+            NavBar(title: "Search", shrink: scrollOffset / 10)
+        }
+        .background(N.bg.ignoresSafeArea())
+        .ignoresSafeArea(edges: .top)
+        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    @ViewBuilder
+    private func content(proxy: ScrollViewProxy) -> some View {
+        if !searched {
+            recents
+        } else if loading && videos.isEmpty {
+            SkeletonGrid()
+        } else if videos.isEmpty {
+            Empty(icon: "magnifyingglass",
+                  title: "No Results",
+                  hint: "Try a different word or a shorter search.",
+                  action: "Clear Search") {
+                cancel()
+            }
+            .frame(minHeight: 320)
+        } else {
+            VideoGrid(videos: videos, top: 8,
+                      bottom: maxPage > 1 ? 4 : nil)
+            PageBar(page: page, maxPage: maxPage) { target in
+                goPage(target, proxy: proxy)
+            }
+        }
+    }
+
+    // MARK: - Field (search_page.dart `_field`)
+
+    private var field: some View {
+        HStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 18))
+                    .foregroundColor(N.faint)
+                    .padding(.horizontal, 11)
+                TextField("Search", text: $text)
+                    .font(.system(size: 16))
+                    .foregroundColor(N.text)
+                    .tint(N.red)
+                    .submitLabel(.search)
+                    .focused($focused)
+                    .onSubmit { search(text) }
+                    .onChange(of: text) { onChanged($0) }
+                if text.isEmpty {
+                    Spacer().frame(width: 11)
+                } else {
+                    Pressable(haptic: .selection, semanticLabel: "Clear text",
+                              onTap: clearField) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 18))
+                            .foregroundColor(N.faint)
+                            .padding(.horizontal, 11)
+                            .frame(height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .frame(height: 44)
+            .background(N.fill)
+            .overlay {
+                RoundedRectangle(cornerRadius: N.rField, style: .continuous)
+                    .strokeBorder(focused ? N.red.opacity(0.8) : .clear,
+                                  lineWidth: focused ? 1.2 : 0.5)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: N.rField, style: .continuous))
+            .animation(Motion.normalAnim, value: focused)
+            .animation(Motion.quickAnim, value: text.isEmpty)
+
+            if focused || !text.isEmpty {
+                NoirButton(label: "Cancel", style: .tertiary, onPressed: cancel)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .animation(Motion.normalAnim, value: focused || !text.isEmpty)
+    }
+
+    // MARK: - Recents / suggestions
+
+    @ViewBuilder
+    private var recents: some View {
+        let typed = text.trimmingCharacters(in: .whitespaces).lowercased()
+        let items = typed.isEmpty
+            ? store.searches
+            : Array(store.searches.filter {
+                $0.lowercased().hasPrefix(typed) && $0.lowercased() != typed
+            }.prefix(5))
+        if typed.isEmpty && items.isEmpty {
+            Empty(icon: "magnifyingglass",
+                  title: "Search NOIR",
+                  hint: "Results appear as you type.")
+                .frame(minHeight: 320)
+        } else {
+            VStack(spacing: 0) {
+                if typed.isEmpty {
+                    HStack {
+                        Text("Recent")
+                            .font(N.head)
+                            .lineSpacing(N.headLineSpacing)
+                            .tracking(-0.3)
+                            .foregroundColor(N.text)
+                        Spacer()
+                        NoirButton(label: "Clear", style: .tertiary,
+                                   onPressed: store.clearSearches)
+                    }
+                    .padding(.leading, Layout.margin)
+                    .padding(.trailing, Layout.margin - 12)
+                    .padding(.top, 8)
+                }
+                ForEach(items, id: \.self) { term in
+                    row(term)
+                }
+                if !typed.isEmpty && typed.count < Self.minLength {
+                    HStack {
+                        Text("Type at least three letters to search.")
+                            .font(N.caption)
+                            .lineSpacing(N.captionLineSpacing)
+                            .foregroundColor(N.sub)
+                        Spacer()
+                    }
+                    .padding(.horizontal, Layout.margin)
+                    .padding(.top, 16)
+                }
+            }
+            .padding(.bottom, Layout.dockInset)
+        }
+    }
+
+    private func row(_ term: String) -> some View {
+        HStack(spacing: 0) {
+            Pressable(pressedScale: 0.98, haptic: .selection,
+                      semanticLabel: term, onTap: { use(term) }) {
+                HStack(spacing: 12) {
+                    Image(systemName: "clock")
+                        .font(.system(size: 18))
+                        .foregroundColor(N.faint)
+                    Text(term)
+                        .font(N.label)
+                        .lineSpacing(N.labelLineSpacing)
+                        .foregroundColor(N.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
+            }
+            Pressable(pressedScale: 0.85,
+                      semanticLabel: "Remove \(term)",
+                      onTap: { store.removeSearch(term) }) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 16))
+                    .foregroundColor(N.faint)
+                    .padding(10)
+                    .contentShape(Rectangle())
+            }
+        }
+        .padding(.leading, Layout.margin)
+        .padding(.trailing, Layout.margin - 10)
+    }
+
+    // MARK: - Search logic (search_page.dart)
+
+    private func search(_ raw: String, page targetPage: Int = 1) {
+        let q = raw.trimmingCharacters(in: .whitespaces)
+        if q.count < Self.minLength { return }
+        if targetPage == 1 { store.addSearch(q) }
+        if q != query {
+            pageCache = [:]
+            donePages = []
+            maxPage = 1
+        }
+        query = q
+        loadTask?.cancel()
+        // Visited page: return exactly as left, no refetch, no reorder.
+        if let hit = pageCache[targetPage], donePages.contains(targetPage) {
+            loading = false
+            searched = true
+            page = targetPage
+            videos = hit
+            return
+        }
+        loading = true
+        searched = true
+        page = targetPage
+        videos = pageCache[targetPage] ?? []
+        let stream = SearchEngine.shared.stream(
+            query: q, page: targetPage,
+            onHasNext: { hasNext in
+                Task { @MainActor in
+                    if hasNext && maxPage < targetPage + 1 {
+                        maxPage = targetPage + 1
+                    }
+                }
+            })
+        loadTask = Task { @MainActor in
+            for await list in stream {
+                if Task.isCancelled { return }
+                videos = list
+                loading = false
+                pageCache[targetPage] = list
+            }
+            if !Task.isCancelled {
+                donePages.insert(targetPage)
+                loading = false
+            }
+        }
+    }
+
+    private func goPage(_ target: Int, proxy: ScrollViewProxy) {
+        if target == page || target < 1 || query.isEmpty { return }
+        search(query, page: target)
+        // Dart restores the exact per-page scroll offset; iOS 16
+        // SwiftUI cannot set one, so return to the top.
+        withAnimation(nil) { proxy.scrollTo("searchTop", anchor: .top) }
+    }
+
+    private func onChanged(_ v: String) {
+        debounceTask?.cancel()
+        let trimmed = v.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            loadTask?.cancel()
+            searched = false
+            loading = false
+            videos = []
+            return
+        }
+        if trimmed.count >= Self.minLength {
+            // Old results belong to the old query: clear them NOW, not
+            // after the debounce, so a stale card can never be tapped
+            // under the new query text.
+            if searched && trimmed != query {
+                loadTask?.cancel()
+                loading = true
+                videos = []
+            }
+            debounceTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                if !Task.isCancelled { search(v) }
+            }
+        } else if searched {
+            // Back under the minimum: old results must not linger.
+            loadTask?.cancel()
+            searched = false
+            loading = false
+            videos = []
+        }
+    }
+
+    private func clearField() {
+        debounceTask?.cancel()
+        loadTask?.cancel()
+        text = ""
+        searched = false
+        loading = false
+        videos = []
+    }
+
+    private func cancel() {
+        clearField()
+        focused = false
+    }
+
+    private func use(_ term: String) {
+        text = term
+        focused = false
+        search(term)
+    }
+}

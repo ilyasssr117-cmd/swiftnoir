@@ -1,0 +1,166 @@
+import SwiftUI
+
+// Home tab — port of home.dart. Category chips, Continue Watching,
+// "Latest <Category>" grid, numbered pagination with visited pages
+// cached exactly as left (no refetch, no reorder).
+
+struct HomeView: View {
+    @Binding var dockMinimized: Bool
+
+    @State private var category = kCategories[0]
+    @State private var videos: [VideoItem] = []
+    @State private var loading = true
+    @State private var page = 1
+    @State private var maxPage = 1
+    @State private var pageCache: [Int: [VideoItem]] = [:]
+    @State private var donePages: Set<Int> = []
+    @State private var scrollOffset: CGFloat = 0
+    @State private var loadTask: Task<Void, Never>?
+
+    @ObservedObject private var store = Store.shared
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        Color.clear.frame(height: 0).id("homeTop")
+                        chipsRow
+                        continueWatching
+                        if videos.isEmpty {
+                            SectionTitle(text: "Latest \(category)",
+                                         top: 16, bottom: 10)
+                        }
+                        if loading && videos.isEmpty {
+                            SkeletonGrid()
+                        } else if videos.isEmpty {
+                            Empty(icon: "exclamationmark.triangle",
+                                  title: "No Videos",
+                                  hint: "Check your connection, then try again.",
+                                  action: "Try Again") {
+                                load(category)
+                            }
+                            .frame(minHeight: 320)
+                        } else {
+                            SectionTitle(text: "Latest \(category)",
+                                         top: 16, bottom: 10)
+                            VideoGrid(videos: videos, related: videos,
+                                      bottom: maxPage > 1 ? 4 : nil)
+                            PageBar(page: page, maxPage: maxPage) { target in
+                                goPage(target, proxy: proxy)
+                            }
+                        }
+                    }
+                    .padding(.top, navBarRestingHeight)
+                    .scrollOffsetMarker()
+                }
+                .noirScrollTracking(offset: $scrollOffset,
+                                    minimized: $dockMinimized)
+                .refreshable {
+                    await SearchEngine.shared.clearCache()
+                    pageCache = [:]
+                    donePages = []
+                    load(category)
+                }
+            }
+            NavBar(title: "Home", shrink: scrollOffset / 10)
+        }
+        .background(N.bg.ignoresSafeArea())
+        .ignoresSafeArea(edges: .top)
+        .toolbar(.hidden, for: .navigationBar)
+        .task {
+            if videos.isEmpty && loading { load(category) }
+        }
+    }
+
+    private var chipsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(kCategories, id: \.self) { c in
+                    NoirChip(label: c, selected: c == category) {
+                        load(c)
+                    }
+                }
+            }
+            .padding(.horizontal, Layout.margin)
+            .padding(.vertical, 4)
+        }
+        // 52 container minus 4 vertical padding each side = 44 touch target.
+        .frame(height: 52)
+    }
+
+    @ViewBuilder
+    private var continueWatching: some View {
+        let history = store.history.filter {
+            !$0.thumb.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        if !history.isEmpty {
+            let w: CGFloat = Layout.shortestSide < 600 ? 220 : 260
+            VStack(alignment: .leading, spacing: 0) {
+                SectionTitle(text: "Continue Watching", top: 12, bottom: 10)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 14) {
+                        ForEach(Array(history.prefix(10)), id: \.key) { video in
+                            VideoCard(video: video, related: history)
+                                .frame(width: w)
+                        }
+                    }
+                    .padding(.horizontal, Layout.margin)
+                }
+            }
+        }
+    }
+
+    // MARK: - Loading (home.dart `_load`)
+
+    private func load(_ cat: String, page targetPage: Int = 1) {
+        loadTask?.cancel()
+        if cat != category {
+            pageCache = [:]
+            donePages = []
+            maxPage = 1
+        }
+        // Visited page: return exactly as left, no refetch, no reorder.
+        if let hit = pageCache[targetPage], donePages.contains(targetPage) {
+            category = cat
+            page = targetPage
+            loading = false
+            videos = hit
+            return
+        }
+        category = cat
+        page = targetPage
+        loading = true
+        videos = pageCache[targetPage] ?? []
+        let stream = SearchEngine.shared.stream(
+            query: cat.lowercased(), channel: "home", page: targetPage,
+            onHasNext: { hasNext in
+                Task { @MainActor in
+                    if hasNext && maxPage < targetPage + 1 {
+                        maxPage = targetPage + 1
+                    }
+                }
+            })
+        loadTask = Task { @MainActor in
+            for await list in stream {
+                if Task.isCancelled { return }
+                videos = list
+                loading = false
+                pageCache[targetPage] = list
+            }
+            if !Task.isCancelled {
+                donePages.insert(targetPage)
+                loading = false
+            }
+        }
+    }
+
+    private func goPage(_ target: Int, proxy: ScrollViewProxy) {
+        if target == page || target < 1 { return }
+        load(category, page: target)
+        // Dart restores the exact per-page scroll offset; SwiftUI on
+        // iOS 16 cannot set a scroll offset, so return to the top.
+        withAnimation(nil) { proxy.scrollTo("homeTop", anchor: .top) }
+    }
+}
