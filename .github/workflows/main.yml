@@ -1,0 +1,57 @@
+name: Build NOIR iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build iOS (unsigned)
+        run: |
+          xcodebuild -project NOIR.xcodeproj \
+            -scheme NOIR \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=$(find build -path "*Release-iphoneos/NOIR.app" -maxdepth 6 | head -1)
+          test -n "$APP"
+          rm -rf Payload NOIR.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/NOIR.app
+          zip -qr NOIR.ipa Payload
+          ls -lh NOIR.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOIR-IPA
+          path: NOIR.ipa
+          if-no-files-found: error
+
+      - name: Publish IPA to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" \
+            --title "NOIR build ${{ github.run_number }}" \
+            --notes "Unsigned IPA" || true
+          gh release upload "build-${{ github.run_number }}" NOIR.ipa --clobber
