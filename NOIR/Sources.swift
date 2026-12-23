@@ -5,6 +5,20 @@ import Foundation
 // pimpbunny.com, ultrathots.com, hornyleak.tv), each with its verified
 // page-N template where one exists. No guessing.
 
+enum SearchFallbackRule: Hashable, Sendable {
+    case none
+    /// The host may return a trending/random list instead of search results.
+    /// The response is retained only when at least one card matches every
+    /// query term across title/channel/URL/tags; ordinary card filtering
+    /// still runs for every host.
+    case randomUnlessQueryMatch
+    /// A body phrase proves that the response is an empty-result page.
+    case bodyContains(String)
+    /// A body phrase identifies a generic homepage unless another phrase
+    /// confirms that an actual query result page was returned.
+    case bodyContainsUnless(String, unless: String)
+}
+
 struct SourceDef: Hashable, Sendable {
     let host: String
     let templates: [String]
@@ -13,14 +27,17 @@ struct SourceDef: Hashable, Sendable {
     let primary: Bool
     /// Some sites serve a reduced card set to mobile UA.
     let desktopUa: Bool
+    let fallbackRule: SearchFallbackRule
 
     init(_ host: String, _ templates: [String], primary: Bool = false,
-         pageTemplate: String? = nil, desktopUa: Bool = false) {
+         pageTemplate: String? = nil, desktopUa: Bool = false,
+         fallbackRule: SearchFallbackRule = .none) {
         self.host = host
         self.templates = templates
         self.primary = primary
         self.pageTemplate = pageTemplate
         self.desktopUa = desktopUa
+        self.fallbackRule = fallbackRule
     }
 
     private func fill(_ t: String, _ q: String, page: Int? = nil) -> String {
@@ -92,21 +109,21 @@ let kSources: [SourceDef] = [
     SourceDef("findhername.net", ["https://findhername.net/search/?q={q}"], pageTemplate: "https://findhername.net/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}"),
     SourceDef("gotanynudes.com", ["https://gotanynudes.com/?s={q}"], pageTemplate: "https://gotanynudes.com/page/{page}/?s={q}"),
     SourceDef("hornyfans.to", ["https://hornyfans.to/search/?q={q}"], pageTemplate: "https://hornyfans.to/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}"),
-    SourceDef("hornyfap.tv", ["https://hornyfap.tv/search/?q={q}"], pageTemplate: "https://hornyfap.tv/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}"),
-    SourceDef("leak.xxx", ["https://leak.xxx/search/?q={q}"], pageTemplate: "https://leak.xxx/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}"),
+    SourceDef("hornyfap.tv", ["https://hornyfap.tv/search/?q={q}"], pageTemplate: "https://hornyfap.tv/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}", fallbackRule: .bodyContainsUnless("top videos today", unless: "videos for:")),
+    SourceDef("leak.xxx", ["https://leak.xxx/search/?q={q}"], pageTemplate: "https://leak.xxx/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}", fallbackRule: .bodyContains("there is no data in this list")),
     SourceDef("pimpbunny.com", ["https://pimpbunny.com/search/{slug}/"]),
     SourceDef("porn4fans.com", ["https://www.porn4fans.com/search/?q={q}"], pageTemplate: "https://www.porn4fans.com/search/?q={q}&mode=async&function=get_block&block_id=custom_list_videos_videos_list_search_result&from_videos={page}"),
     SourceDef("porndd.com", ["https://porndd.com/search/?q={q}"], pageTemplate: "https://porndd.com/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}"),
     SourceDef("porntn.com", ["https://porntn.com/video/?q={q}"], pageTemplate: "https://porntn.com/video/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}"),
-    SourceDef("shareanynudes.com", ["https://shareanynudes.com/search/?q={q}"], pageTemplate: "https://shareanynudes.com/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}"),
-    SourceDef("sheeshfans.com", ["https://sheeshfans.com/search/?q={q}"], pageTemplate: "https://sheeshfans.com/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}"),
+    SourceDef("shareanynudes.com", ["https://shareanynudes.com/search/?q={q}"], pageTemplate: "https://shareanynudes.com/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}", fallbackRule: .bodyContainsUnless("top videos today", unless: "videos for:")),
+    SourceDef("sheeshfans.com", ["https://sheeshfans.com/search/?q={q}"], pageTemplate: "https://sheeshfans.com/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}", fallbackRule: .randomUnlessQueryMatch),
     SourceDef("thotflix.com", ["https://thotflix.com/?s={q}"], pageTemplate: "https://thotflix.com/page/{page}/?s={q}"),
     SourceDef("thothd.com", ["https://thothd.com/search/?q={q}"], pageTemplate: "https://thothd.com/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}"),
     SourceDef("thotslife.com", ["https://thotslife.com/?s={q}"], pageTemplate: "https://thotslife.com/page/{page}/?s={q}"),
     SourceDef("tsthots.com", ["https://tsthots.com/search/?q={q}"], pageTemplate: "https://tsthots.com/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}"),
     SourceDef("ultrathots.com", ["https://ultrathots.com/search/?q={q}"]),
     SourceDef("viralxxxporn.com", ["https://viralxxxporn.com/search/?q={q}"], pageTemplate: "https://viralxxxporn.com/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}"),
-    SourceDef("www.3movs.com", ["https://www.3movs.com/search_videos/?q={q}"], pageTemplate: "https://www.3movs.com/search_videos/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}"),
+    SourceDef("www.3movs.com", ["https://www.3movs.com/search_videos/?q={q}"], pageTemplate: "https://www.3movs.com/search_videos/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}", fallbackRule: .bodyContains("there is no data in this list")),
     SourceDef("www.tube8.com", ["https://www.tube8.com/searches.html?q={q}"], pageTemplate: "https://www.tube8.com/searches.html/?q={q}&page={page}"),
     SourceDef("x-tg.tube", ["https://x-tg.tube/search/{slug}/"], pageTemplate: "https://x-tg.tube/search/{slug}/{page}/"),
     SourceDef("xxbrits.com", ["https://www.xxbrits.com/search/?q={q}"], pageTemplate: "https://www.xxbrits.com/search/?q={q}&mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from_videos={page}&q={q}"),
@@ -121,7 +138,7 @@ let kSources: [SourceDef] = [
     SourceDef("leakslove.com", ["https://leakslove.com/?s={q}"], pageTemplate: "https://leakslove.com/page/{page}/?s={q}"),
     SourceDef("pornone.com", ["https://pornone.com/search?q={q}"], primary: true, pageTemplate: "https://pornone.com/search/{page}?q={q}", desktopUa: true),
     SourceDef("www.fpo.xxx", ["https://www.fpo.xxx/search/{slug}/"], primary: true, pageTemplate: "https://www.fpo.xxx/search/{slug}/?from_videos={page}"),
-    SourceDef("www.thepornbang.com", ["https://www.thepornbang.com/search/{slug}/"], primary: true, pageTemplate: "https://www.thepornbang.com/search/{slug}/{page}/"),
+    SourceDef("www.thepornbang.com", ["https://www.thepornbang.com/search/{slug}/"], primary: true, pageTemplate: "https://www.thepornbang.com/search/{slug}/{page}/", fallbackRule: .randomUnlessQueryMatch),
     SourceDef("allpornstream.com", ["https://allpornstream.com/posts?search={q}"], primary: true, pageTemplate: "https://allpornstream.com/posts?search={q}&page={page}"),
     SourceDef("feettube.net", ["https://feettube.net/tag/{slug}/"], primary: true, pageTemplate: "https://feettube.net/tag/{slug}/page/{page}/"),
     SourceDef("x-x-x.tube", ["https://x-x-x.tube/search/{slug}/"], primary: true, pageTemplate: "https://x-x-x.tube/search/{slug}/{page}/"),

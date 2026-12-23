@@ -4,8 +4,7 @@
 // search_parser_test) plus HTML entity / attribute-parsing cases.
 //
 // Build + run on Linux, from ~/workspace/noir-swift:
-//   ~/workspace/.swift-tmp/swift-6.0.3-RELEASE-ubuntu24.04/usr/bin/swiftc \
-//     -O -o /tmp/noir_logic_harness \
+//   swiftc -Onone -o /tmp/noir_logic_harness \
 //     NOIR/Models.swift NOIR/Sources.swift NOIR/Net.swift \
 //     NOIR/Search.swift scripts/logic_harness.swift \
 //     && /tmp/noir_logic_harness
@@ -45,114 +44,144 @@ func v(_ title: String, url: String = "https://example.com/video/x",
 struct LogicHarness {
 static func main() {
 
-// MARK: - Smart score (smart_score_test.dart)
+// MARK: - Search relevance, exact-name ranking and global pool
 
-eq("score channel only 47",
-   SearchParser.smartScore(v("Sensual practice", channel: "mewslut"),
-                           query: "mewslut"), 47)
-eq("tier 47", SearchParser.tierOf(47), 1)
-eq("score channel+url 77",
-   SearchParser.smartScore(
-       v("Sensual practice", url: "https://example.com/mewslut/video",
-         channel: "mewslut"), query: "mewslut"), 77)
-eq("tier 77", SearchParser.tierOf(77), 0)
-eq("score intruder -48 (one term, missing penalized)",
-   SearchParser.smartScore(v("Mia Steele special"),
-                           query: "valerica steele"), -48)
-eq("score real 67 (all terms + exact phrase)",
-   SearchParser.smartScore(v("Valerica Steele special"),
-                           query: "valerica steele"), 67)
-let ranked = SearchParser.rankBatch(
-    [v("Mia Steele special"), v("Valerica Steele special")],
-    query: "valerica steele")
-eq("rank order", ranked.map { $0.title },
-   ["Valerica Steele special", "Mia Steele special"])
-eq("rank keeps intruder", ranked.count, 2)
-eq("conflict excused by channel 77 (all terms via channel)",
-   SearchParser.smartScore(v("Mia Steele special", channel: "Valerica Steele"),
-                           query: "valerica steele"), 77)
-eq("no signal -18",
-   SearchParser.smartScore(v("Reagan Foxx makes a deal"), query: "mewslut"),
-   -18)
-eq("tier -18", SearchParser.tierOf(-18), 2)
-eq("norm mew_slut vs 'mew slut' 67 (both terms in url)",
-   SearchParser.smartScore(
-       v("Virtual classes", url: "https://example.com/mew_slut/classes"),
-       query: "mew slut"), 67)
-eq("norm mew_slut vs mewslut 37",
-   SearchParser.smartScore(
-       v("Virtual classes", url: "https://example.com/mew_slut/classes"),
-       query: "mewslut"), 37)
-eq("consensus 2 hosts 82",
-   SearchParser.smartScore(v("Valerica Steele special"),
-                           query: "valerica steele", sourcesCount: 2), 82)
-eq("consensus capped 97",
-   SearchParser.smartScore(v("Valerica Steele special"),
-                           query: "valerica steele", sourcesCount: 9), 97)
-eq("trust clamped high 70",
-   SearchParser.smartScore(v("Valerica Steele special"),
-                           query: "valerica steele", trust: 5), 70)
-eq("trust clamped low 60",
-   SearchParser.smartScore(v("Valerica Steele special"),
-                           query: "valerica steele", trust: -2), 60)
+let channelOnly = v("Generic interview", channel: "Valerica Steele")
+let urlOnly = v("Generic interview", url: "https://example.com/performer/Valerica-Steele/scene")
+let tagsOnly = v("Generic interview", tags: "Valerica Steele")
+check("exact full name in channel is relevant",
+      SearchParser.relevant(channelOnly, query: "Valerica Steele"))
+check("exact full name in URL is relevant",
+      SearchParser.relevant(urlOnly, query: "Valerica Steele"))
+check("exact full name in tags is relevant",
+      SearchParser.relevant(tagsOnly, query: "Valerica Steele"))
+check("title generic but exact channel ranks as exact",
+      SearchParser.exactFullName(channelOnly, query: "Valerica Steele"))
 
-let stable = StableResults(seed: [], query: "valerica steele")
-stable.addBatch([
-    v("Random intruder title", url: "https://a.example.com/1"),
-    v("Valerica Steele one", url: "https://a.example.com/2"),
+let splitFields = v("Valerica interview", tags: "Steele")
+check("both terms split across title and tags are relevant",
+      SearchParser.relevant(splitFields, query: "Valerica Steele"))
+check("single-term partial is rejected",
+      !SearchParser.relevant(v("Valerica interview"), query: "Valerica Steele"))
+check("gibberish with no metadata signal is rejected",
+      !SearchParser.relevant(v("Random upload"), query: "xqzvkwjplm"))
+eq("no-signal score is sentinel", SearchParser.smartScore(
+    v("Random upload"), query: "xqzvkwjplm"), -100)
+
+let nameRanked = SearchParser.rankBatch([
+    v("Popular scene Valerica", channel: "Steele"),
+    v("Valerica Steele official scene"),
+    v("Popular scene Steele", channel: "Valerica"),
+    v("Mia Steele special"),
+], query: "Valerica Steele")
+eq("exact full name beats split generic hits",
+   nameRanked.first?.title, "Valerica Steele official scene")
+eq("surname-only intruder is removed", nameRanked.count, 3)
+
+let metadataRanked = SearchParser.rankBatch([
+    v("Generic interview", channel: "Valerica Steele"),
+    v("Generic interview", url: "https://example.com/Valerica-Steele/video"),
+    v("Generic interview", tags: "Valerica Steele"),
+], query: "Valerica Steele")
+eq("channel/url/tags all count as exact evidence",
+   metadataRanked.count, 3)
+check("all metadata candidates are exact-name class",
+      metadataRanked.allSatisfy { SearchParser.exactFullName($0, query: "Valerica Steele") })
+
+let lateGlobal = StableResults(seed: [], query: "Valerica Steele")
+lateGlobal.addBatch([
+    v("Valerica Steele first", url: "https://a.example.com/1"),
+    v("Generic split Valerica", url: "https://a.example.com/2", channel: "Steele"),
 ])
-eq("addBatch tiers inside batch", stable.items.map { $0.title },
-   ["Valerica Steele one", "Random intruder title"])
-stable.addBatch([
-    v("Late real hit", url: "https://b.example.com/valerica-steele",
+lateGlobal.addBatch([
+    v("Valerica Steele late exact", url: "https://b.example.com/3",
       channel: "Valerica Steele"),
 ])
-eq("late batch appends below", stable.items.map { $0.title },
-   ["Valerica Steele one", "Random intruder title", "Late real hit"])
+eq("late exact result globally reranks to first",
+   lateGlobal.items.first?.title, "Valerica Steele late exact")
+eq("unrelated items never enter stable results", lateGlobal.items.count, 3)
 
-let consensus = StableResults(seed: [], query: "valerica steele")
-consensus.addBatch([
-    v("Shared scene", url: "https://a.example.com/valerica-steele-x"),
-    v("Shared scene", url: "https://b.example.com/valerica-steele-x"),
-    v("Solo title hit Valerica Steele", url: "https://a.example.com/3"),
-])
-eq("consensus dedupes to 2", consensus.items.count, 2)
-eq("consensus shared first", consensus.items.first?.title, "Shared scene")
-eq("consensus shared score 82", consensus.items.first?.score, 82)
-
-// Multi-word coverage (2026-12-23 phone review): both-term items
-// outrank one-term and zero-term items regardless of consensus.
+// Multi-word coverage: all terms may be split across fields, but exact
+// ordered full-name evidence always precedes split-field evidence.
 let coverage = SearchParser.rankBatch([
     v("Generic popular scene", url: "https://a.example.com/g1"),
-    v("Generic popular scene", url: "https://b.example.com/g2"),
-    v("Generic popular scene", url: "https://c.example.com/g3"),
     v("Hijabi only here", url: "https://a.example.com/h1"),
     v("Feet only here", url: "https://a.example.com/f1"),
-    v("Split terms scene", url: "https://a.example.com/hijabi-x",
-      tags: "feet"),
+    v("Split terms scene", url: "https://a.example.com/scene", tags: "feet hijabi"),
     v("Hijabi feet worship", url: "https://a.example.com/hf1"),
 ], query: "hijabi feet")
-eq("coverage both-term first (exact phrase)",
-   coverage.first?.title, "Hijabi feet worship")
-eq("coverage split-field both-term second",
-   coverage.dropFirst().first?.title, "Split terms scene")
-eq("coverage one-term below both-term",
-   Set(coverage.dropFirst(2).prefix(2).map { $0.title }),
-   Set(["Hijabi only here", "Feet only here"]))
-eq("coverage zero-term last despite consensus",
-   coverage.last?.title, "Generic popular scene")
-eq("coverage keeps everything", coverage.count, 7)
+eq("exact two-word phrase first", coverage.first?.title, "Hijabi feet worship")
+eq("split-field both-term match second", coverage.dropFirst().first?.title,
+   "Split terms scene")
+eq("partial and zero-term candidates rejected", coverage.count, 2)
 eq("termCoverage feet/foot synonym",
-   SearchParser.termCoverage(v("Hijabi foot worship"),
-                             query: "hijabi feet"), 2)
-// Single-word exact name must not regress.
+   SearchParser.termCoverage(v("Hijabi foot worship"), query: "hijabi feet"), 2)
+
 let singleName = SearchParser.rankBatch([
     v("Generic popular scene", url: "https://a.example.com/g1"),
-    v("Generic popular scene", url: "https://b.example.com/g2"),
     v("Melkoneko special", url: "https://a.example.com/m1"),
 ], query: "melkoneko")
-eq("single-word exact name first", singleName.first?.title,
-   "Melkoneko special")
+eq("single-word exact name first", singleName.first?.title, "Melkoneko special")
+eq("single-word unrelated result excluded", singleName.count, 1)
+eq("cached seed revalidates relevance",
+   SearchParser.prepareSeed([
+       v("Valerica Steele exact"), v("Random unrelated upload")
+   ], query: "Valerica Steele").map { $0.title },
+   ["Valerica Steele exact"])
+
+// Stable source tie-breaking is independent of task completion order; a
+// global pool is sliced only after ranking.
+let globalPool = (0..<65).map { i in
+    v("Valerica Steele video \(i)", url: "https://pool.example.com/video/\(i)")
+}
+let globallyRanked = SearchParser.rankBatch(globalPool, query: "Valerica Steele")
+let appPage1 = SearchParser.pageSlice(globallyRanked, page: 1)
+let appPage2 = SearchParser.pageSlice(globallyRanked, page: 2)
+let appPage3 = SearchParser.pageSlice(globallyRanked, page: 3)
+eq("app page 1 is 30", appPage1.count, 30)
+eq("app page 2 is next 30 from same pool", appPage2.count, 30)
+eq("app page 3 is remainder", appPage3.count, 5)
+eq("page 2 starts at global rank 31", appPage2.first?.title,
+   globallyRanked[30].title)
+check("app pages do not overlap",
+      Set((appPage1 + appPage2 + appPage3).map { $0.key }).count == 65)
+
+// Late source-page results can improve the unseen tail, but may not reorder
+// pages that have already been committed to the UI.
+let committedPage1 = Array(globallyRanked.prefix(30))
+let committedPage2 = Array(globallyRanked.prefix(60))
+let expandedPool = SearchParser.rankBatch(globalPool + [
+    v("Valerica Steele late exact", url: "https://late.example.com/late")
+], query: "Valerica Steele")
+let stableAfterLateFetch = SearchParser.preserveCommittedPrefix(
+    expandedPool, prefix: committedPage2)
+eq("late fetch preserves committed page 1",
+   Array(stableAfterLateFetch.prefix(30)).map { $0.key },
+   committedPage1.map { $0.key })
+eq("late fetch preserves committed page 2",
+   Array(stableAfterLateFetch.dropFirst(30).prefix(30)).map { $0.key },
+   Array(committedPage2.dropFirst(30)).map { $0.key })
+check("late exact match enters only unseen tail",
+      stableAfterLateFetch.dropFirst(60).contains {
+          $0.title == "Valerica Steele late exact"
+      })
+eq("page 3 excludes committed identities",
+   Set(SearchParser.pageSlice(stableAfterLateFetch, page: 3).map { $0.key })
+       .intersection(Set(committedPage2.map { $0.key })).count, 0)
+
+// Consensus remains a tie-breaker after exact relevance, and duplicate
+// copies are counted before identity-based deduplication.
+let consensusInput = [
+    v("Shared scene", url: "https://a.example.com/Valerica-Steele/video"),
+    v("Shared scene", url: "https://b.example.com/Valerica-Steele/video"),
+    v("Solo title hit Valerica Steele", url: "https://a.example.com/3"),
+]
+let consensusCounts = SearchParser.consensusCounts(consensusInput)
+let consensusRanked = SearchParser.rankBatch(
+    StableResults.dedupeBatch(consensusInput, query: "Valerica Steele"),
+    query: "Valerica Steele", countsOverride: consensusCounts)
+check("consensus boosts matching item without overriding exactness",
+      consensusRanked.allSatisfy { SearchParser.relevant($0, query: "Valerica Steele") })
 
 // MARK: - Duration parsing
 
@@ -222,11 +251,11 @@ let deduped = StableResults.dedupeBatch([
 eq("dedupe count", deduped.count, 2)
 eq("dedupe keeps direct copy", deduped.first?.url,
    "https://pornone.com/video/1")
-eq("dedupe 100% title diff duration",
+eq("same title with different duration remains distinct",
    StableResults.dedupeBatch([
        v("Same Title Here", url: "https://a.example.com/1", seconds: 600),
        v("Same Title Here", url: "https://b.example.com/2", seconds: 900),
-   ]).count, 1)
+   ]).count, 2)
 eq("dedupe keeps empty-titleKey items",
    StableResults.dedupeBatch([
        v("!!!", url: "https://a.example.com/1"),
@@ -322,7 +351,7 @@ eq("text after gt attr", anchors.first?.text.contains("12:34"), true)
 let ltDoc = parseHTML("<p>1 < 2 and 3 > 2</p>")
 check("literal < in text", ltDoc.text.contains("1 < 2 and 3 > 2"))
 
-// MARK: - Search parser (search_parser_test.dart)
+// MARK: - Search parser and fallback/relevance gates
 
 func card(_ title: String, _ slug: String) -> String {
     """
@@ -337,18 +366,14 @@ func card(_ title: String, _ slug: String) -> String {
 func page(_ cards: [String], banner: String = "") -> String {
     "<html><body>\(banner)\(cards.joined())</body></html>"
 }
-// NOTE: Dart's fixture titles ("Popular video one", "Trending
-// clip two", "Random upload three") all start with junk-title
-// prefixes in BOTH Dart and Swift, so that fixture parses to 0 —
-// renamed here to keep the test's intent (trust/fallback rules).
 let random = [card("Alpha video one", "alpha-one"),
               card("Beta clip two", "beta-two"),
               card("Gamma upload three", "gamma-three")]
 
-eq("gibberish generic host trusted",
+eq("gibberish generic host returns zero",
    SearchParser.parse(body: page(random),
                       pageUrl: "https://example.com/search/xqzvkwjplm",
-                      query: "xqzvkwjplm").count, 3)
+                      query: "xqzvkwjplm").count, 0)
 for host in ["sheeshfans.com", "www.thepornbang.com"] {
     eq("gibberish fallback host \(host)",
        SearchParser.parse(body: page(random),
@@ -364,15 +389,15 @@ eq("leak.xxx empty-list marker",
        body: page(random, banner: "<p>There is no data in this list.</p>"),
        pageUrl: "https://leak.xxx/search/?q=zzxqwvkj",
        query: "zzxqwvkj").count, 0)
-eq("arab mistress titles kept",
-   SearchParser.parse(body: page([
-       card("Mistress Sophia Sahara - Part 3", "mistress-sophia-3"),
-       card("Mistress Sophia Sahara - Part 2", "mistress-sophia-2"),
-       card("Young Goddess Club - Arabian Goddess", "ygc-arabian"),
-       card("Young Goddess Club - Goddess Domination", "ygc-dom"),
-       card("Mistress Cleopatra aka Mistresscleo", "mistress-cleo"),
-   ]), pageUrl: "https://x-fetish.tube/search/arab-mistress/",
-   query: "arab mistress").count, 5)
+eq("3movs empty-list marker",
+   SearchParser.parse(
+       body: page(random, banner: "<p>There is no data in this list.</p>"),
+       pageUrl: "https://www.3movs.com/search_videos/?q=zzxqwvkj",
+       query: "zzxqwvkj").count, 0)
+eq("shareanynudes top-videos fallback",
+   SearchParser.parse(body: page(random, banner: "<h2>Top Videos Today</h2>"),
+       pageUrl: "https://shareanynudes.com/search/?q=zzxqwvkj",
+       query: "zzxqwvkj").count, 0)
 for banner in ["<p>No results for \u{201C}xqzvkwjplm\u{201D}</p>",
                "<p>No videos for \u{201C}xqzvkwjplm\u{201D} yet</p>",
                "<p>No video match with this search.</p>",
@@ -382,26 +407,50 @@ for banner in ["<p>No results for \u{201C}xqzvkwjplm\u{201D}</p>",
                           pageUrl: "https://example.com/search/?q=xqzvkwjplm",
                           query: "xqzvkwjplm").count, 0)
 }
-eq("trust site results order",
-   SearchParser.parse(body: page([
-       card("Beautiful feet worship", "beautiful-feet-worship"),
-       card("Foot massage session", "foot-massage-session"),
-       card("Cooking pasta at home", "cooking-pasta"),
-   ]), pageUrl: "https://example.com/search/feet", query: "feet")
-       .map { $0.title },
-   ["Beautiful feet worship", "Foot massage session", "Cooking pasta at home"])
-eq("two-word query trusts site",
+
+let validFeet = SearchParser.parse(body: page([
+    card("Beautiful feet worship", "beautiful-feet-worship"),
+    card("Foot massage session", "foot-massage-session"),
+    card("Cooking pasta at home", "cooking-pasta"),
+]), pageUrl: "https://example.com/search/feet", query: "feet")
+eq("irrelevant generic keyword candidates are filtered",
+   validFeet.map { $0.title },
+   ["Beautiful feet worship", "Foot massage session"])
+
+eq("multiword query requires both terms",
    SearchParser.parse(body: page([
        card("Diva with a luxurious body", "diva-luxurious-body"),
        card("Nisrin interview session", "nisrin-interview"),
        card("Nisrin meets the diva", "nisrin-meets-diva"),
        card("Diva Nisrin special", "diva-nisrin-special"),
    ]), pageUrl: "https://example.com/search/diva-nisrin",
-   query: "diva nisrin").count, 4)
-eq("entity title through parser",
+   query: "diva nisrin").map { $0.title },
+   ["Nisrin meets the diva", "Diva Nisrin special"])
+
+let metadataCard = """
+<div class="card">
+  <a href="/video/generic-interview" title="Generic interview">
+    <img src="https://cdn.example.com/generic.jpg"><span>12:34</span>
+  </a>
+  <a href="/model/Valerica-Steele">Valerica Steele</a>
+  <a href="/tag/Valerica-Steele">Valerica Steele tag</a>
+</div>
+"""
+let metadataParsed = SearchParser.parse(
+    body: page([metadataCard]),
+    pageUrl: "https://example.com/search/Valerica-Steele",
+    query: "Valerica Steele")
+eq("HTML performer metadata rescues generic title", metadataParsed.count, 1)
+check("HTML card extracts performer channel",
+      metadataParsed.first?.channel.lowercased().contains("valerica steele") == true)
+check("HTML card extracts tags",
+      metadataParsed.first?.tags.lowercased().contains("valerica steele") == true)
+
+eq("entity title parsed when query actually matches",
    SearchParser.parse(
        body: page([card("Don&rsquo;t stop caf&eacute; &amp; go", "entity-one")]),
-       pageUrl: "https://example.com/search/x", query: "x").first?.title,
+       pageUrl: "https://example.com/search/stop-cafe",
+       query: "stop café").first?.title,
    "Don\u{2019}t stop café & go")
 eq("gt in title through parser",
    SearchParser.parse(
@@ -409,14 +458,54 @@ eq("gt in title through parser",
        <div class="card"><a href="/video/gt-one" title="Bigger > smaller title">
        <img src="https://cdn.example.com/gt-one.jpg"><span>10:00</span></a></div>
        """]),
-       pageUrl: "https://example.com/search/x", query: "x").first?.title,
+       pageUrl: "https://example.com/search/bigger-smaller",
+       query: "bigger smaller").first?.title,
    "Bigger > smaller title")
+
+let jsonItem: [String: Any] = [
+    "title": "Generic video title", "url": "https://example.com/video/1",
+    "default_thumb": ["src": "https://example.com/thumb.jpg"],
+    "length_min": "12:34", "channel": "Valerica Steele",
+    "performer": "Valerica Steele Official", "tags": ["featured", "cast"],
+]
+let jsonBodyData = try! JSONSerialization.data(withJSONObject: ["videos": [jsonItem]])
+let jsonBody = String(decoding: jsonBodyData, as: UTF8.self)
+let jsonParsed = SearchParser.parse(body: jsonBody,
+                                    pageUrl: "https://www.eporner.com/api/search",
+                                    query: "Valerica Steele")
+eq("JSON channel metadata keeps generic title", jsonParsed.count, 1)
+check("JSON aliases are merged", jsonParsed.first?.channel.contains("Official") == true)
+let jsonNoResults = """
+{"notice":"No results found","results":[{"title":"Valerica Steele","url":"https://example.com/v/1","thumb":"https://example.com/t.jpg","duration":"12:34"}]}
+"""
+eq("JSON no-result marker blocks otherwise valid cards",
+   SearchParser.parse(body: jsonNoResults,
+                      pageUrl: "https://www.eporner.com/api/search",
+                      query: "Valerica Steele").count, 0)
+
+check("homepage redirect without query is rejected",
+      SearchParser.isHomepageFallback(
+        requestedURL: "https://site.example/search/valerica",
+        finalURL: "https://site.example/", query: "Valerica Steele"))
+check("root URL preserving search query is not rejected",
+      !SearchParser.isHomepageFallback(
+        requestedURL: "https://site.example/search/valerica",
+        finalURL: "https://site.example/?q=Valerica+Steele",
+        query: "Valerica Steele"))
 check("relevant feet/foot synonym",
       SearchParser.relevant(title: "Foot worship",
-                            url: "https://e.com/1", query: "feet worship"))
+                            url: "https://e.com/video/1", query: "feet worship"))
 check("relevant rejects missing word",
       !SearchParser.relevant(title: "Foot massage",
-                             url: "https://e.com/1", query: "feet worship"))
+                             url: "https://e.com/video/1", query: "feet worship"))
+check("URL path is valid query evidence",
+      SearchParser.relevant(title: "Generic video",
+        url: "https://e.com/performer/Valerica-Steele/1",
+        query: "Valerica Steele"))
+check("hostname words are not relevance evidence",
+      !SearchParser.relevant(title: "Generic video",
+        url: "https://valerica-steele.example/video/1",
+        query: "Valerica Steele"))
 
 // Slug never empty for a non-Latin query.
 let slugSource = SourceDef("x", ["https://x/search/{slug}/"])

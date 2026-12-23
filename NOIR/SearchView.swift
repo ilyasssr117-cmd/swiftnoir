@@ -259,8 +259,12 @@ struct SearchView: View {
             query: q, page: targetPage,
             onHasNext: { hasNext in
                 Task { @MainActor in
-                    if hasNext && maxPage < targetPage + 1 {
-                        maxPage = targetPage + 1
+                    if hasNext {
+                        maxPage = max(maxPage, targetPage + 1)
+                    } else if targetPage == 1 {
+                        maxPage = 1
+                    } else {
+                        maxPage = min(maxPage, targetPage)
                     }
                 }
             })
