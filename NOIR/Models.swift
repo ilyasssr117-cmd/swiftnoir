@@ -1,7 +1,7 @@
 import Foundation
 
-/// Port of models.dart. JSON keys t/u/th/s/r/c/g exactly like Dart;
-/// `score` is never persisted (disk items carry score 0, recomputed).
+/// Port of models.dart. Existing Dart keys t/u/th/s/r/c/g are preserved;
+/// qq is NOIR's query-scoped Tier-2 confirmation. `score` is never persisted.
 struct VideoItem: Codable, Hashable, Identifiable, Sendable {
     let title: String
     let url: String
@@ -15,12 +15,18 @@ struct VideoItem: Codable, Hashable, Identifiable, Sendable {
     var channel: String = ""
     /// Tag / category names from the search card, space-joined.
     var tags: String = ""
+    /// Normalized exact query that produced this card from a clean response
+    /// with page-level term evidence. Empty means the card has no source-level
+    /// query confirmation. Binding the marker to the query prevents a cached
+    /// generic card from being admitted for a different search.
+    var sourceQueryConfirmation: String = ""
 
     var id: String { key }
 
     init(title: String, url: String, thumb: String, seconds: Int,
          referer: String = "", score: Int = 0,
-         channel: String = "", tags: String = "") {
+         channel: String = "", tags: String = "",
+         sourceQueryConfirmation: String = "") {
         self.title = title
         self.url = url
         self.thumb = thumb
@@ -29,11 +35,19 @@ struct VideoItem: Codable, Hashable, Identifiable, Sendable {
         self.score = score
         self.channel = channel
         self.tags = tags
+        self.sourceQueryConfirmation = sourceQueryConfirmation
     }
 
     func withScore(_ s: Int) -> VideoItem {
         VideoItem(title: title, url: url, thumb: thumb, seconds: seconds,
-                  referer: referer, score: s, channel: channel, tags: tags)
+                  referer: referer, score: s, channel: channel, tags: tags,
+                  sourceQueryConfirmation: sourceQueryConfirmation)
+    }
+
+    func withSourceQueryConfirmation(_ queryKey: String) -> VideoItem {
+        VideoItem(title: title, url: url, thumb: thumb, seconds: seconds,
+                  referer: referer, score: score, channel: channel, tags: tags,
+                  sourceQueryConfirmation: queryKey)
     }
     /// Dart name.
     func copyWith(score: Int? = nil) -> VideoItem { withScore(score ?? self.score) }
@@ -62,7 +76,7 @@ struct VideoItem: Codable, Hashable, Identifiable, Sendable {
     // MARK: Codable (t/u/th/s/r/c/g, with Dart fromJson fallbacks)
 
     private enum CodingKeys: String, CodingKey {
-        case t, u, th, s, r, c, g
+        case t, u, th, s, r, c, g, qq
         case title, url, thumb, duration, referer, channel, tags
     }
 
@@ -75,6 +89,9 @@ struct VideoItem: Codable, Hashable, Identifiable, Sendable {
         try c.encode(referer, forKey: .r)
         try c.encode(channel, forKey: .c)
         try c.encode(tags, forKey: .g)
+        if !sourceQueryConfirmation.isEmpty {
+            try c.encode(sourceQueryConfirmation, forKey: .qq)
+        }
     }
 
     init(from decoder: Decoder) throws {
@@ -101,6 +118,7 @@ struct VideoItem: Codable, Hashable, Identifiable, Sendable {
         referer = str([.r, .referer])
         channel = str([.c, .channel])
         tags = str([.g, .tags])
+        sourceQueryConfirmation = str([.qq])
         score = 0
     }
 }

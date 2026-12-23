@@ -353,10 +353,12 @@ enum SearchParser {
     ]
 
     // ---- Relevance admission and global ranking ----
-    // Search results are admitted only when every distinct query term is
-    // evidenced by title, performer/channel, URL path/query, or tags.
-    // Exact ordered full-name matches rank ahead of split-field matches;
-    // consensus and source trust are tie-breakers, never relevance proof.
+    // Tier 1 admits cards carrying every distinct query term across title,
+    // performer/channel, URL path/query, or tags. Tier 2 admits partial-term
+    // cards or siblings from a clean response for this exact query. Cards with
+    // no term signal and no exact-query confirmation remain excluded.
+    // Exact ordered full-name matches lead each tier; consensus and source
+    // trust are tie-breakers, never relevance proof.
 
     static func tokens(_ raw: String) -> [String] {
         var v = raw.lowercased()
@@ -367,6 +369,11 @@ enum SearchParser {
     private static func uniqueTokens(_ raw: String) -> [String] {
         var seen = Set<String>()
         return tokens(raw).filter { seen.insert($0).inserted }
+    }
+
+    /// Stable query identity for persisted Tier-2 source confirmation.
+    static func queryConfirmationKey(_ query: String) -> String {
+        uniqueTokens(query).joined(separator: " ").lowercased()
     }
 
     /// Name normalization: spaces/dashes/underscores/dots vanish.
@@ -487,15 +494,16 @@ enum SearchParser {
         return !metadataFields.contains { fullMatch($0, q, q.joined()) }
     }
 
-    /// Score is now subordinate to explicit match class. Exact full-name
-    /// evidence starts at 100; split-field all-term matches start at 50.
-    /// Consensus (max 12) and trust (max 4) cannot outrank an exact name.
+    /// Score is subordinate to admission tier. Full query evidence starts
+    /// at 100; partial evidence starts at 50; source-confirmed cards whose
+    /// individual metadata omits the query start below both at 20.
+    /// Consensus and trust remain small tie-breakers.
     static func smartScore(_ v: VideoItem, query: String,
                            sourcesCount: Int = 1,
                            trust: Double? = nil) -> Int {
         let q = uniqueTokens(query)
         guard !q.isEmpty else { return 0 }
-        guard relevant(v, query: query) else { return -100 }
+        guard let admissionTier = admissionTier(v, query: query) else { return -100 }
         let exact = exactFullName(v, query: query)
         let titleExact = fullMatch(v.title, q, q.joined())
         let channelExact = fullMatch(v.channel, q, q.joined())
@@ -506,8 +514,26 @@ enum SearchParser {
         let fieldBonus = (titleExact ? 8 : 0) + (channelExact ? 10 : 0)
             + (urlExact ? 6 : 0) + (tagsExact ? 6 : 0)
         let conflictPenalty = surnameConflict(v, query: query) ? 60 : 0
-        return (exact ? 100 : 50) + fieldBonus + consensus + trustBonus
+        let base = admissionTier == 0 ? 100 : (termCoverage(v, query: query) > 0 ? 50 : 20)
+        return (exact ? max(100, base) : base) + fieldBonus + consensus + trustBonus
             - conflictPenalty
+    }
+
+    /// Admission is deliberately tiered rather than a boolean all-terms
+    /// gate. Tier 0 contains every term. Tier 1 contains partial-term cards
+    /// plus source-confirmed cards from a clean exact-query response. A
+    /// source confirmation is set only after its page contained some term
+    /// evidence, so an all-no-signal/gibberish search still admits nothing.
+    static func admissionTier(_ v: VideoItem, query: String) -> Int? {
+        let required = uniqueTokens(query)
+        guard !required.isEmpty else { return nil }
+        let covered = termCoverage(v, query: query)
+        if covered == required.count { return 0 }
+        if covered > 0
+            || v.sourceQueryConfirmation == queryConfirmationKey(query) {
+            return 1
+        }
+        return nil
     }
 
     /// Compatibility tier: exact-name candidates occupy the top band;
@@ -537,35 +563,40 @@ enum SearchParser {
         return hosts.mapValues { $0.count }
     }
 
-    /// Globally rank a complete candidate pool. Invalid/partial matches are
-    /// removed here as a final defensive gate, including cached candidates.
+    /// Globally rank a complete candidate pool: all Tier 0 candidates first,
+    /// then Tier 1 candidates. Stable input order breaks otherwise-equal ties.
     static func rankBatch(_ items: [VideoItem], query: String,
                           countsOverride: [String: Int]? = nil) -> [VideoItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty { return [] }
-        let eligible = items.enumerated().filter { relevant($0.element, query: q) }
-        let counts = countsOverride ?? consensusCounts(eligible.map { $0.element })
-        let scored: [(Int, VideoItem)] = eligible.map { i, v in
-            (i, v.withScore(smartScore(
+        let eligible = items.enumerated().compactMap { index, item
+            -> (Int, Int, VideoItem)? in
+            guard let tier = admissionTier(item, query: q) else { return nil }
+            return (index, tier, item)
+        }
+        let counts = countsOverride ?? consensusCounts(eligible.map { $0.2 })
+        let scored: [(Int, Int, VideoItem)] = eligible.map { i, tier, v in
+            (i, tier, v.withScore(smartScore(
                 v, query: q,
                 sourcesCount: counts[identityKey(v)] ?? 1)))
         }
         return scored.sorted { a, b in
-            let exactA = exactFullName(a.1, query: q)
-            let exactB = exactFullName(b.1, query: q)
+            if a.1 != b.1 { return a.1 < b.1 }
+            let exactA = exactFullName(a.2, query: q)
+            let exactB = exactFullName(b.2, query: q)
             if exactA != exactB { return exactA }
-            let conflictA = surnameConflict(a.1, query: q)
-            let conflictB = surnameConflict(b.1, query: q)
+            let conflictA = surnameConflict(a.2, query: q)
+            let conflictB = surnameConflict(b.2, query: q)
             if conflictA != conflictB { return !conflictA }
-            let ca = termCoverage(a.1, query: q)
-            let cb = termCoverage(b.1, query: q)
+            let ca = termCoverage(a.2, query: q)
+            let cb = termCoverage(b.2, query: q)
             if ca != cb { return ca > cb }
-            if a.1.score != b.1.score { return a.1.score > b.1.score }
-            let titleA = exactInTitle(a.1, query: q)
-            let titleB = exactInTitle(b.1, query: q)
+            if a.2.score != b.2.score { return a.2.score > b.2.score }
+            let titleA = exactInTitle(a.2, query: q)
+            let titleB = exactInTitle(b.2, query: q)
             if titleA != titleB { return titleA }
             return a.0 < b.0
-        }.map { $0.1 }
+        }.map { $0.2 }
     }
 
     static func relevant(_ v: VideoItem, query: String) -> Bool {
@@ -657,23 +688,45 @@ enum SearchParser {
         }
     }
 
+    /// Tier-2 page confirmation is allowed only for a response produced by
+    /// this exact query after redirect/no-result/fallback checks passed, and
+    /// only when at least one parsed card on that response contains a query
+    /// term. This lets its generic sibling cards survive in Tier 2 while a
+    /// completely signal-free gibberish response remains empty.
+    static func confirmedQueryPageItems(_ items: [VideoItem], query: String,
+                                        hasFallbackMarkers: Bool = false)
+        -> [VideoItem] {
+        guard !hasFallbackMarkers,
+              !uniqueTokens(query).isEmpty,
+              items.contains(where: { termCoverage($0, query: query) > 0 })
+        else { return [] }
+        let confirmation = queryConfirmationKey(query)
+        return items.map { $0.withSourceQueryConfirmation(confirmation) }
+    }
+
     static func trustSiteResults(_ items: [VideoItem], query: String,
                                  noResultPage: Bool = false,
-                                 pageUrl: String = "") -> [VideoItem] {
+                                 pageUrl: String = "",
+                                 allowNoTermEvidence: Bool = false) -> [VideoItem] {
         guard !noResultPage else { return [] }
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return items
         }
-        // Every source is held to the same card-level relevance contract.
-        return items.filter { relevant($0, query: query) }
+        // Standalone parser callers get only cards with at least one term.
+        // The network fetch path may retain no-signal cards temporarily, but
+        // it confirms them only if the same clean source page has term signal.
+        return allowNoTermEvidence
+            ? items
+            : items.filter { termCoverage($0, query: query) > 0 }
     }
 
     /// Cached results are revalidated with current metadata-aware relevance
     /// and globally ranked before the first cached paint.
     static func prepareSeed(_ items: [VideoItem], query: String) -> [VideoItem] {
         let displayable = items.filter(isDisplayableResult)
-        let trusted = trustSiteResults(displayable, query: query)
-        return rankBatch(trusted, query: query)
+        // Cached Tier-2 cards carry a persisted confirmation for this exact
+        // normalized query. The global ranker rejects confirmations for others.
+        return rankBatch(displayable, query: query)
     }
 
     static func isJunk(title: String, url: String) -> Bool {
@@ -794,17 +847,20 @@ enum SearchParser {
     }
 
     static func parse(body: String, pageUrl: String, query: String,
-                      fallbackRule: SearchFallbackRule? = nil) -> [VideoItem] {
+                      fallbackRule: SearchFallbackRule? = nil,
+                      allowNoTermEvidence: Bool = false) -> [VideoItem] {
         let noResult = noResultPage(body: body, pageUrl: pageUrl,
                                     fallbackRule: fallbackRule, query: query)
         if noResult { return [] }
         if body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
             return parseJson(body: body, pageUrl: pageUrl, query: query,
-                             fallbackRule: fallbackRule)
+                             fallbackRule: fallbackRule,
+                             allowNoTermEvidence: allowNoTermEvidence)
         }
         if pageUrl.contains("allpornstream.com") {
             return parseAllPornStream(body: body, pageUrl: pageUrl, query: query,
-                                      fallbackRule: fallbackRule)
+                                      fallbackRule: fallbackRule,
+                                      allowNoTermEvidence: allowNoTermEvidence)
         }
         let doc = parseHTML(body)
         var out: [VideoItem] = []
@@ -833,19 +889,20 @@ enum SearchParser {
             var item = VideoItem(title: title, url: url, thumb: thumbUrl,
                                  seconds: seconds, referer: pageUrl,
                                  channel: channel, tags: tags)
-            guard relevant(item, query: query) else { continue }
             item = item.withScore(smartScore(item, query: query))
             if seen.insert(item.key).inserted { out.append(item) }
             if out.count >= 40 { break }
         }
-        return trustSiteResults(out, query: query, pageUrl: pageUrl)
+        return trustSiteResults(out, query: query, pageUrl: pageUrl,
+                                allowNoTermEvidence: allowNoTermEvidence)
     }
 
     /// allpornstream: cards in the Next.js RSC payload as escaped
     /// JSON-LD VideoObject entries. Preview mp4s are never candidates.
     static func parseAllPornStream(body: String, pageUrl: String,
                                    query: String,
-                                   fallbackRule: SearchFallbackRule? = nil) -> [VideoItem] {
+                                   fallbackRule: SearchFallbackRule? = nil,
+                                   allowNoTermEvidence: Bool = false) -> [VideoItem] {
         if noResultPage(body: body, pageUrl: pageUrl,
                         fallbackRule: fallbackRule, query: query) { return [] }
         let flat = body
@@ -875,17 +932,18 @@ enum SearchParser {
             if isJunk(title: title, url: url) { continue }
             var item = VideoItem(title: title, url: url, thumb: thumbUrl,
                                  seconds: seconds, referer: pageUrl)
-            guard relevant(item, query: query) else { continue }
             item = item.withScore(smartScore(item, query: query))
             if seen.insert(item.key).inserted { out.append(item) }
             if out.count >= 40 { break }
         }
-        return trustSiteResults(out, query: query, pageUrl: pageUrl)
+        return trustSiteResults(out, query: query, pageUrl: pageUrl,
+                                allowNoTermEvidence: allowNoTermEvidence)
     }
 
     static func parseJson(body: String, pageUrl: String,
                           query: String,
-                          fallbackRule: SearchFallbackRule? = nil) -> [VideoItem] {
+                          fallbackRule: SearchFallbackRule? = nil,
+                          allowNoTermEvidence: Bool = false) -> [VideoItem] {
         if noResultPage(body: body, pageUrl: pageUrl,
                         fallbackRule: fallbackRule, query: query) { return [] }
         guard let data = body.data(using: .utf8),
@@ -939,19 +997,19 @@ enum SearchParser {
                 channel: field(["channel", "uploader", "performer", "model",
                                 "models", "pornstars", "actors"]),
                 tags: field(["tags", "categories", "keywords"]))
-            guard relevant(item, query: query) else { continue }
             item = item.withScore(smartScore(item, query: query))
             out.append(item)
             if out.count >= 40 { break }
         }
-        return trustSiteResults(out, query: query, pageUrl: pageUrl)
+        return trustSiteResults(out, query: query, pageUrl: pageUrl,
+                                allowNoTermEvidence: allowNoTermEvidence)
     }
 }
 
 // MARK: - StableResults
 
 /// Merge and globally rerank the complete admitted pool. The UI's page
-/// cache preserves already-visited 30-item slices; the underlying search
+/// cache preserves already-visited 60-item slices; the underlying search
 /// collection itself is never treated as source-page-sized blocks.
 final class StableResults {
     static let maxItems = 2_000
@@ -962,7 +1020,7 @@ final class StableResults {
     init(seed: [VideoItem] = [], query: String = "") {
         self.query = query
         let validSeed = seed.filter {
-            isDisplayableResult($0) && SearchParser.relevant($0, query: query)
+            isDisplayableResult($0)
         }
         let consensus = SearchParser.consensusCounts(validSeed)
         _items = SearchParser.rankBatch(
@@ -1006,11 +1064,16 @@ final class StableResults {
             seconds: preferred.seconds, referer: preferred.referer,
             score: max(preferred.score, other.score),
             channel: join(preferred.channel, other.channel),
-            tags: join(preferred.tags, other.tags))
+            tags: join(preferred.tags, other.tags),
+            sourceQueryConfirmation: preferred.sourceQueryConfirmation.isEmpty
+                ? other.sourceQueryConfirmation : preferred.sourceQueryConfirmation)
     }
 
     private static func isBetter(_ candidate: VideoItem, than current: VideoItem,
                                  query: String) -> Bool {
+        let ct = SearchParser.admissionTier(candidate, query: query) ?? Int.max
+        let ot = SearchParser.admissionTier(current, query: query) ?? Int.max
+        if ct != ot { return ct < ot }
         let ce = SearchParser.exactFullName(candidate, query: query)
         let oe = SearchParser.exactFullName(current, query: query)
         if ce != oe { return ce }
@@ -1054,7 +1117,7 @@ final class StableResults {
         guard !batch.isEmpty else { return false }
         let old = _items
         let combined = _items + batch.filter {
-            isDisplayableResult($0) && SearchParser.relevant($0, query: query)
+            isDisplayableResult($0)
         }
         let consensus = SearchParser.consensusCounts(combined)
         let deduped = Self.dedupeBatch(combined, query: query)
@@ -1076,8 +1139,19 @@ final class StableResults {
 /// mixdrop, streamtape or filemoon mirror pass.
 enum ApsMirrorFilter {
     static let playableProviders: Set<String> = ["mixdrop", "streamtape", "filemoon"]
+    static let maxConcurrentVerifications = 8
+    static let verificationDeadline: TimeInterval = 3
+    static let perItemTimeout: TimeInterval = 2.2
+    static let maxCachedVerdicts = 240
+
+    private enum VerifyEvent: Sendable {
+        case result(index: Int, playable: Bool)
+        case deadline
+    }
+
     private static let lock = NSLock()
     private static var verdicts: [String: Bool] = [:]
+    private static var verdictOrder: [String] = []
 
     static func isAps(_ v: VideoItem) -> Bool {
         hostOf(v.url).contains("allpornstream")
@@ -1103,55 +1177,240 @@ enum ApsMirrorFilter {
         let cached = verdicts[v.url]
         lock.unlock()
         if let cached { return cached }
-        let r = await Net.get(v.url, referer: v.url, timeout: 8,
-                              maxBytes: 160 * 1024)
-        // Unverified = not shown.
+
+        let r = await Net.get(v.url, referer: v.url,
+                              timeout: perItemTimeout, maxBytes: 160 * 1024)
+        // Unverified = not shown. The network layer enforces this as a hard
+        // wall-clock deadline and cancels its URLSession task on cancellation.
         let ok = r.map { playableBody($0.body) } ?? false
         lock.lock()
+        if verdicts[v.url] == nil { verdictOrder.append(v.url) }
         verdicts[v.url] = ok
+        while verdictOrder.count > maxCachedVerdicts {
+            let expired = verdictOrder.removeFirst()
+            verdicts.removeValue(forKey: expired)
+        }
         lock.unlock()
         return ok
     }
 
-    /// Drop doodstream-only items; others pass untouched. Bounded
-    /// 4-wide so verifies never starve the shared page gate.
+    /// All mirror checks share one short batch deadline. Previously this
+    /// awaited every candidate in serial groups of four, so one noisy search
+    /// card could keep a multi-source search alive for tens of seconds.
     static func filter(_ items: [VideoItem]) async -> [VideoItem] {
-        if !items.contains(where: isAps) { return items }
-        let gate = AsyncGate(4)
-        let verdicts: [Bool] = await withTaskGroup(of: (Int, Bool).self) { group in
-            for (i, v) in items.enumerated() {
+        let apsItems = items.enumerated().filter { isAps($0.element) }
+        if apsItems.isEmpty { return items }
+
+        let gate = AsyncGate(maxConcurrentVerifications)
+        var playable = [Bool](repeating: false, count: items.count)
+        for (index, item) in items.enumerated() where !isAps(item) {
+            playable[index] = true
+        }
+
+        await withTaskGroup(of: VerifyEvent.self) { group in
+            for (index, item) in apsItems {
                 group.addTask {
-                    if !isAps(v) { return (i, true) }
-                    guard await gate.acquire() else { return (i, false) }
-                    let ok = await verify(v)
-                    gate.release()
-                    return (i, ok)
+                    guard await gate.acquire(timeout: verificationDeadline) else {
+                        return .result(index: index, playable: false)
+                    }
+                    defer { gate.release() }
+                    let ok = await verify(item)
+                    return .result(index: index, playable: ok)
                 }
             }
-            var out = [Bool](repeating: true, count: items.count)
-            for await (i, ok) in group { out[i] = ok }
-            return out
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(
+                        verificationDeadline * 1_000_000_000))
+                } catch {
+                    return .deadline
+                }
+                return .deadline
+            }
+
+            var completed = 0
+            for await event in group {
+                switch event {
+                case let .result(index, isPlayable):
+                    playable[index] = isPlayable
+                    completed += 1
+                    if completed >= apsItems.count { group.cancelAll() }
+                case .deadline:
+                    group.cancelAll()
+                    return
+                }
+            }
         }
-        return items.enumerated().filter { verdicts[$0.offset] }.map { $0.element }
+
+        return items.enumerated().filter { playable[$0.offset] }.map { $0.element }
     }
+}
+
+// MARK: - Source completion state
+
+/// A missing network response is not an empty search page. Only an actual
+/// empty/fallback response exhausts a source; a timeout keeps the same native
+/// page number pending for a later retry.
+enum SearchSourceOutcome: Sendable {
+    case results([VideoItem])
+    case empty
+    case retryableFailure
+    case cancelled
+}
+
+struct SearchSourceCompletion: Sendable {
+    let index: Int
+    let source: SourceDef
+    let page: Int
+    let outcome: SearchSourceOutcome
+
+    var items: [VideoItem] {
+        if case .results(let items) = outcome { return items }
+        return []
+    }
+}
+
+/// Cursor state is independently testable. Retryable failures increment a
+/// counter but do not advance `nextPage` or mark the source exhausted.
+struct SearchSourceProgress: Sendable {
+    private(set) var lastSuccessfulPage = 0
+    private(set) var isExhausted = false
+    private(set) var retriesOnCurrentPage = 0
+
+    var nextPage: Int { lastSuccessfulPage + 1 }
+    var shouldFetch: Bool { !isExhausted }
+
+    mutating func merge(_ other: SearchSourceProgress) {
+        if other.lastSuccessfulPage > lastSuccessfulPage {
+            lastSuccessfulPage = other.lastSuccessfulPage
+            retriesOnCurrentPage = other.retriesOnCurrentPage
+        } else if other.lastSuccessfulPage == lastSuccessfulPage {
+            retriesOnCurrentPage = max(retriesOnCurrentPage,
+                                       other.retriesOnCurrentPage)
+        }
+        isExhausted = isExhausted || other.isExhausted
+    }
+
+    @discardableResult
+    mutating func apply(_ outcome: SearchSourceOutcome, page: Int,
+                        hasPageTemplate: Bool) -> Bool {
+        guard !isExhausted, page == nextPage else { return false }
+        switch outcome {
+        case .results(let items) where !items.isEmpty:
+            lastSuccessfulPage = page
+            retriesOnCurrentPage = 0
+            if !hasPageTemplate { isExhausted = true }
+            return true
+        case .empty:
+            isExhausted = true
+            retriesOnCurrentPage = 0
+            return true
+        case .retryableFailure:
+            retriesOnCurrentPage += 1
+            return true
+        case .cancelled:
+            return false
+        case .results:
+            isExhausted = true
+            return true
+        }
+    }
+}
+
+/// Retry limits apply to one background-fill session, not to the lifetime of
+/// a source/query. A later app-page request creates a fresh window, so a source
+/// that repeatedly timed out remains eligible for another attempt.
+struct SearchBackgroundRetryWindow {
+    let maxAttemptsPerSourcePage: Int
+    private var failures: [String: Int] = [:]
+
+    init(maxAttemptsPerSourcePage: Int) {
+        self.maxAttemptsPerSourcePage = max(0, maxAttemptsPerSourcePage)
+    }
+
+    private func key(host: String, page: Int) -> String {
+        "\(host)|\(page)"
+    }
+
+    func shouldAttempt(host: String, page: Int) -> Bool {
+        (failures[key(host: host, page: page)] ?? 0) < maxAttemptsPerSourcePage
+    }
+
+    mutating func record(_ completion: SearchSourceCompletion) {
+        guard case .retryableFailure = completion.outcome else { return }
+        let k = key(host: completion.source.host, page: completion.page)
+        failures[k, default: 0] += 1
+    }
+
+    func failureCount(host: String, page: Int) -> Int {
+        failures[key(host: host, page: page)] ?? 0
+    }
+}
+
+private enum SearchRoundEvent: Sendable {
+    case result(SearchSourceCompletion)
+    case firstPaintDeadline
+    case blockingDeadline
+}
+
+/// Mailbox used by a blocking search turn to observe unstructured source
+/// tasks. Ending the mailbox wait never cancels those source tasks; their
+/// results are retained in the query's bounded late-result queue.
+private final class SearchRoundMailbox: @unchecked Sendable {
+    let stream: AsyncStream<SearchRoundEvent>
+    private let continuation: AsyncStream<SearchRoundEvent>.Continuation
+    private let expected: Int
+    private let lock = NSLock()
+    private var completed = 0
+
+    init(expected: Int) {
+        self.expected = expected
+        var stored: AsyncStream<SearchRoundEvent>.Continuation!
+        self.stream = AsyncStream(bufferingPolicy: .bufferingNewest(128)) {
+            stored = $0
+        }
+        self.continuation = stored
+        if expected == 0 { continuation.finish() }
+    }
+
+    func record(_ completion: SearchSourceCompletion) {
+        lock.lock()
+        completed += 1
+        let shouldFinish = completed >= expected
+        lock.unlock()
+        continuation.yield(.result(completion))
+        if shouldFinish { continuation.finish() }
+    }
+
+    func signal(_ event: SearchRoundEvent) {
+        continuation.yield(event)
+    }
+
+    func finish() { continuation.finish() }
 }
 
 // MARK: - SearchEngine
 
 /// Multi-source search pool. Native source pages are fetched into one
 /// query-wide candidate pool, ranked once across all hosts, then sliced
-/// into application pages of 30. Previously visited UI pages are cached
+/// into application pages of 60. Previously visited UI pages are cached
 /// by SearchView and therefore remain stable when later source pages load.
 final class SearchEngine: @unchecked Sendable {
     static let shared = SearchEngine()
     static let ttl: TimeInterval = 15 * 60
-    static let appPageSize = 30
+    static let appPageSize = 60
     static let firstPaintDeadline: TimeInterval = 2.5
     static let pageOneExpansionRounds = 1
     static let maxRawPoolItems = 2_400
     static let maxSourcePageItems = 80
+    static let maxSearchDuration: TimeInterval = 12
+    static let sourceRequestTimeout: TimeInterval = 3
+    static let sourceQueueTimeout: TimeInterval = 3
+    static let maxNativeRoundsPerAppPage = 3
+    /// Background filling has no UI wait cap. It continues until source
+    /// pages are exhausted or the existing bounded raw pool is full.
+    static let maxBackgroundRetriesPerSourcePage = 2
     private static let maxPoolItems = 2_000
-    private static let maxNativePages = 20
     private static let maxPageOneRounds = 1 + pageOneExpansionRounds
     private static let memEntries = 10
     private static let poolEntries = 3
@@ -1171,17 +1430,28 @@ final class SearchEngine: @unchecked Sendable {
         // A hard ceiling prevents slow/broad queries from retaining every
         // card returned by every source-native page.
         var rawItems: [VideoItem] = []
-        var sourcePages: [String: Int] = [:]
-        var hasMoreHosts: Set<String> = []
+        var sourceProgress: [String: SearchSourceProgress] = [:]
         var committedPrefix: [VideoItem] = []
         var didCommitFirstPage = false
         var loadedPageOne = false
+
+        var hasMoreHosts: Set<String> {
+            Set(sourceProgress.compactMap { $0.value.shouldFetch ? $0.key : nil })
+        }
     }
 
-    private enum RoundEvent {
-        case result(index: Int, source: SourceDef, page: Int, items: [VideoItem])
-        case deadline
-        case cancelled
+    private struct ActiveSourceTask {
+        let poolKey: String
+        let channel: String
+        let generation: Int
+        let task: Task<SearchSourceOutcome, Never>
+        var listeners: [SearchRoundMailbox]
+    }
+
+    private struct ActiveBackgroundFillTask {
+        let channel: String
+        let generation: Int
+        let task: Task<Void, Never>
     }
 
     private let lock = NSLock()
@@ -1192,6 +1462,11 @@ final class SearchEngine: @unchecked Sendable {
     private var sourcePageCumulative: [String: [VideoItem]] = [:]
     private var cumulativeOrder: [String] = []
     private var gens: [String: Int] = [:]
+    private var activeQueries: [String: String] = [:]
+    private var sourceTasks: [String: ActiveSourceTask] = [:]
+    private var lateSourceResults: [String: [SearchSourceCompletion]] = [:]
+    private var lateSourceItemCounts: [String: Int] = [:]
+    private var backgroundFillTasks: [String: ActiveBackgroundFillTask] = [:]
 
     private init() {}
 
@@ -1248,136 +1523,350 @@ final class SearchEngine: @unchecked Sendable {
     private func rememberPool(_ key: String, _ value: PoolEntry) {
         lock.lock()
         if pools[key] == nil { poolOrder.append(key) }
-        pools[key] = value
+        var merged = pools[key] ?? value
+        var knownURLs = Set(merged.rawItems.map { $0.key })
+        let room = max(0, Self.maxRawPoolItems - merged.rawItems.count)
+        if room > 0 {
+            for item in value.rawItems where !item.key.isEmpty {
+                if knownURLs.insert(item.key).inserted && merged.rawItems.count < Self.maxRawPoolItems {
+                    merged.rawItems.append(item)
+                }
+            }
+        }
+        for (host, progress) in value.sourceProgress {
+            if var existing = merged.sourceProgress[host] {
+                existing.merge(progress)
+                merged.sourceProgress[host] = existing
+            } else {
+                merged.sourceProgress[host] = progress
+            }
+        }
+        if merged.committedPrefix.isEmpty {
+            merged.committedPrefix = value.committedPrefix
+        } else if value.committedPrefix.count >= merged.committedPrefix.count {
+            let oldIDs = merged.committedPrefix.map { SearchParser.identityKey($0) }
+            let newPrefixIDs = Array(value.committedPrefix.prefix(oldIDs.count))
+                .map { SearchParser.identityKey($0) }
+            if oldIDs == newPrefixIDs { merged.committedPrefix = value.committedPrefix }
+        }
+        merged.didCommitFirstPage = merged.didCommitFirstPage || value.didCommitFirstPage
+        merged.loadedPageOne = merged.loadedPageOne || value.loadedPageOne
+        pools[key] = merged
         while poolOrder.count > Self.poolEntries {
             pools.removeValue(forKey: poolOrder.removeFirst())
         }
         lock.unlock()
     }
 
-    private func fetch(_ s: SourceDef, query: String, channel: String,
-                       gen: Int, page: Int) async -> [VideoItem] {
-        // One total budget per source/page, including gate queue time and
-        // alternate URL attempts; no slow host can hold a search round open.
-        let sourceDeadline = Date().addingTimeInterval(3)
+    private func sourceRequestKey(_ poolKey: String, _ host: String,
+                                  _ page: Int, _ channel: String,
+                                  _ generation: Int) -> String {
+        "\(poolKey)|\(channel)|g\(generation)|\(host)|\(page)"
+    }
+
+    /// Starts a source-page task once and lets multiple app-page requests
+    /// observe the same in-flight work. The Task is intentionally unstructured:
+    /// ending the current UI wait does not cancel useful network work.
+    private func startOrJoinSourceTask(
+        poolKey: String, request: (index: Int, source: SourceDef, page: Int),
+        query: String, channel: String, gen: Int,
+        mailbox: SearchRoundMailbox
+    ) {
+        let requestKey = sourceRequestKey(
+            poolKey, request.source.host, request.page, channel, gen)
+        lock.lock()
+
+        if let cached = lateSourceResults[poolKey]?.first(where: {
+            $0.source.host == request.source.host && $0.page == request.page
+        }) {
+            lock.unlock()
+            mailbox.record(cached)
+            return
+        }
+
+        if var active = sourceTasks[requestKey] {
+            active.listeners.append(mailbox)
+            sourceTasks[requestKey] = active
+            lock.unlock()
+            return
+        }
+
+        let task = Task<SearchSourceOutcome, Never> { [weak self] in
+            guard let self else { return .cancelled }
+            let outcome = await self.fetchOutcome(
+                request.source, query: query, channel: channel,
+                gen: gen, page: request.page)
+            self.finishSourceTask(
+                poolKey: poolKey, requestKey: requestKey,
+                completion: SearchSourceCompletion(
+                    index: request.index, source: request.source,
+                    page: request.page, outcome: outcome))
+            return outcome
+        }
+        sourceTasks[requestKey] = ActiveSourceTask(
+            poolKey: poolKey, channel: channel, generation: gen,
+            task: task, listeners: [mailbox])
+        lock.unlock()
+    }
+
+    private func finishSourceTask(poolKey: String, requestKey: String,
+                                  completion: SearchSourceCompletion) {
+        lock.lock()
+        guard let active = sourceTasks.removeValue(forKey: requestKey) else {
+            // The query was cleared or invalidated while this unstructured
+            // request was finishing. Do not resurrect a discarded pool.
+            lock.unlock()
+            return
+        }
+        let isCurrentGeneration = gens[active.channel] == active.generation
+            && active.poolKey == poolKey
+        if isCurrentGeneration {
+            switch completion.outcome {
+            case .results, .empty:
+                var list = lateSourceResults[poolKey] ?? []
+                let currentItems = lateSourceItemCounts[poolKey] ?? 0
+                let incomingCount = completion.items.count
+                // Bound both retained result payload and completion metadata.
+                if list.count < 256,
+                   currentItems + incomingCount <= Self.maxRawPoolItems {
+                    list.append(completion)
+                    lateSourceResults[poolKey] = list
+                    lateSourceItemCounts[poolKey] = currentItems + incomingCount
+                }
+            case .retryableFailure, .cancelled:
+                break
+            }
+        }
+        let listeners = active.listeners
+        lock.unlock()
+
+        for listener in listeners { listener.record(completion) }
+    }
+
+    private func takeLateSourceResults(_ poolKey: String)
+        -> [SearchSourceCompletion] {
+        lock.lock(); defer { lock.unlock() }
+        let results = lateSourceResults.removeValue(forKey: poolKey) ?? []
+        lateSourceItemCounts.removeValue(forKey: poolKey)
+        return results
+    }
+
+    private func cancelObsoleteWork(keepingPoolKey poolKey: String,
+                                   channel: String, generation: Int) {
+        lock.lock()
+        let obsoleteSourceTasks = sourceTasks.values
+            .filter {
+                $0.poolKey != poolKey
+                    || ($0.channel == channel && $0.generation != generation)
+            }.map(\.task)
+        let obsoleteFillKeys = backgroundFillTasks.compactMap { key, value in
+            (key != poolKey
+                || (value.channel == channel && value.generation != generation))
+                ? key : nil
+        }
+        let obsoleteFillTasks = obsoleteFillKeys.compactMap {
+            backgroundFillTasks.removeValue(forKey: $0)?.task
+        }
+        for key in Array(lateSourceResults.keys) where key != poolKey {
+            lateSourceResults.removeValue(forKey: key)
+            lateSourceItemCounts.removeValue(forKey: key)
+        }
+        lock.unlock()
+        obsoleteSourceTasks.forEach { $0.cancel() }
+        obsoleteFillTasks.forEach { $0.cancel() }
+    }
+
+    private func apply(_ completion: SearchSourceCompletion,
+                       to pool: inout PoolEntry) {
+        let host = completion.source.host
+        var progress = pool.sourceProgress[host] ?? SearchSourceProgress()
+        let accepted = progress.apply(
+            completion.outcome, page: completion.page,
+            hasPageTemplate: completion.source.pageTemplate != nil)
+        pool.sourceProgress[host] = progress
+        guard accepted else { return }
+        if case .results(let items) = completion.outcome {
+            appendBounded(items, to: &pool)
+        }
+    }
+
+    private func fetchOutcome(_ s: SourceDef, query: String, channel: String,
+                              gen: Int, page: Int) async -> SearchSourceOutcome {
+        // One bounded budget per source/page, including queue time and URL
+        // alternatives. A nil response is retryable, never a genuine empty page.
+        let sourceBudget = Self.sourceRequestTimeout + Self.sourceQueueTimeout
+        let sourceDeadline = Date().addingTimeInterval(sourceBudget)
+        var receivedHTTPResponse = false
+        var sawHomepageFallback = false
+        var sawRequestFailure = false
+
         for url in s.pageUrlsFor(query, page) {
-            if isStale(channel, gen) { return [] }
+            if Task.isCancelled { return .cancelled }
+            if isStale(channel, gen) { return .cancelled }
             let remaining = sourceDeadline.timeIntervalSinceNow
             guard remaining > 0.05 else { break }
-            let r = await Net.get(
-                url, referer: url, timeout: remaining,
-                cancelled: { [weak self] in self?.isStale(channel, gen) ?? true },
+            let requestTimeout = min(Self.sourceRequestTimeout, remaining)
+            let queueTimeout = min(Self.sourceQueueTimeout, remaining)
+            let response = await Net.get(
+                url, referer: url, timeout: requestTimeout,
+                queueTimeout: queueTimeout,
+                cancelled: { [weak self] in
+                    Task.isCancelled || (self?.isStale(channel, gen) ?? true)
+                },
                 desktopUa: s.desktopUa)
-            guard let r, !isStale(channel, gen) else { continue }
-            let finalURL = r.finalUrl.isEmpty ? url : r.finalUrl
+            if Task.isCancelled || isStale(channel, gen) { return .cancelled }
+            guard let response else {
+                sawRequestFailure = true
+                continue
+            }
+            receivedHTTPResponse = true
+
+            let finalURL = response.finalUrl.isEmpty ? url : response.finalUrl
             if SearchParser.isHomepageFallback(
                 requestedURL: url, finalURL: finalURL, query: query) {
+                sawHomepageFallback = true
                 Diag.note("search.homepageFallback.\(s.host)",
                           NSError(domain: "search", code: 2))
                 continue
             }
-            // Parse against the final response URL so relative links resolve
-            // correctly after a legitimate canonical-host redirect.
-            let items0 = await Task.detached(priority: .userInitiated) {
-                SearchParser.parse(body: r.body, pageUrl: finalURL,
-                                   query: query, fallbackRule: s.fallbackRule)
-            }.value
-            // Keep a single unusually broad source page from creating a
-            // large temporary fan-in array before the query-wide pool cap.
-            var items = Array(items0.prefix(Self.maxSourcePageItems))
-            if !items.isEmpty {
-                if s.host.contains("allpornstream") {
-                    items = await ApsMirrorFilter.filter(items)
-                    if isStale(channel, gen) { return [] }
-                }
-                let pageKey = sourcePageKey(query, s.host, page)
-                if page > 1,
-                   let previous = cumulative(sourcePageKey(query, s.host, page - 1)),
-                   !previous.isEmpty {
-                    let novel = SearchParser.onlyNewPageItems(
-                        previouslySeen: previous, current: items)
-                    if novel.isEmpty {
-                        Diag.note("search.paginationDuplicate.\(s.host)",
-                                  NSError(domain: "search", code: 1))
-                        return []
-                    }
-                    let boundedNovel = Array(novel.prefix(Self.maxSourcePageItems))
-                    rememberSourcePage(pageKey, previous + boundedNovel)
-                    return boundedNovel
-                }
-                rememberSourcePage(pageKey, items)
-                return items
+            if SearchParser.noResultPage(
+                body: response.body, pageUrl: finalURL,
+                fallbackRule: s.fallbackRule, query: query) {
+                return .empty
             }
-            if s.primary { break }
+
+            // Parsing is allowed to retain unmatched cards temporarily. They
+            // receive Tier-2 source confirmation only if this exact-query page
+            // itself contains at least one card with a query-term signal.
+            let parsed = await Task.detached(priority: .userInitiated) {
+                SearchParser.parse(
+                    body: response.body, pageUrl: finalURL, query: query,
+                    fallbackRule: s.fallbackRule,
+                    allowNoTermEvidence: true)
+            }.value
+            if Task.isCancelled || isStale(channel, gen) { return .cancelled }
+
+            let confirmedPageItems = SearchParser.confirmedQueryPageItems(
+                parsed, query: query, hasFallbackMarkers: false)
+            guard !confirmedPageItems.isEmpty else {
+                // A response without any term evidence is not confirmation
+                // that the site honored this query (even when HTTP 200).
+                if s.fallbackRule == .randomUnlessQueryMatch {
+                    sawHomepageFallback = true
+                }
+                if s.primary { break }
+                continue
+            }
+
+            var items = Array(confirmedPageItems.prefix(Self.maxSourcePageItems))
+            if s.host.contains("allpornstream") {
+                items = await ApsMirrorFilter.filter(items)
+                if Task.isCancelled || isStale(channel, gen) { return .cancelled }
+            }
+            guard !items.isEmpty else { return .empty }
+
+            // Native source-page overlap is removed before the global pool.
+            let pageKey = sourcePageKey(query, s.host, page)
+            if page > 1,
+               let previous = cumulative(sourcePageKey(query, s.host, page - 1)),
+               !previous.isEmpty {
+                let novel = SearchParser.onlyNewPageItems(
+                    previouslySeen: previous, current: items)
+                if novel.isEmpty {
+                    Diag.note("search.paginationDuplicate.\(s.host)",
+                              NSError(domain: "search", code: 1))
+                    return .empty
+                }
+                let boundedNovel = Array(novel.prefix(Self.maxSourcePageItems))
+                rememberSourcePage(pageKey, previous + boundedNovel)
+                return .results(boundedNovel)
+            }
+            rememberSourcePage(pageKey, items)
+            return .results(items)
         }
-        return []
+
+        if Task.isCancelled || isStale(channel, gen) { return .cancelled }
+        // If one configured URL timed out, keep the source retryable even if
+        // another alternative returned an unmatched shell page. Only a fully
+        // completed, signal-free response set is considered genuinely empty.
+        if sawRequestFailure { return .retryableFailure }
+        if sawHomepageFallback || receivedHTTPResponse { return .empty }
+        return .retryableFailure
     }
 
-    /// Fetch a native source page concurrently. When a first-paint deadline
-    /// is supplied, the parent receives an ordered partial snapshot at the
-    /// deadline and as later sources finish; requests continue in the
-    /// background until completion or cancellation.
+    /// Waits for source completions only for the caller's UI budget. Each
+    /// fetch runs in a retained unstructured task; on a blocking deadline the
+    /// mailbox closes while those tasks continue and enqueue late results.
     private func fetchRound(
-        query: String, channel: String, gen: Int,
+        query: String, poolKey: String, channel: String, gen: Int,
         requests: [(index: Int, source: SourceDef, page: Int)],
         firstPaintAfter: TimeInterval? = nil,
-        onPartial: (([(index: Int, source: SourceDef, page: Int, items: [VideoItem])]) -> Void)? = nil
-    ) async -> [(index: Int, source: SourceDef, page: Int, items: [VideoItem])] {
-        await withTaskGroup(of: RoundEvent.self) { group in
-            for request in requests {
-                group.addTask { [self] in
-                    let list = await fetch(request.source, query: query,
-                                           channel: channel, gen: gen,
-                                           page: request.page)
-                    return .result(index: request.index, source: request.source,
-                                   page: request.page, items: list)
-                }
-            }
-            if let firstPaintAfter {
-                group.addTask {
-                    do {
-                        try await Task.sleep(nanoseconds: UInt64(firstPaintAfter * 1_000_000_000))
-                        return .deadline
-                    } catch {
-                        return .cancelled
-                    }
-                }
-            }
-
-            var results: [(index: Int, source: SourceDef, page: Int, items: [VideoItem])] = []
-            var completed = 0
-            var deadlineReached = false
-            var lastEmission = Date.distantPast
-            for await event in group {
-                if isStale(channel, gen) {
-                    group.cancelAll()
-                    break
-                }
-                switch event {
-                case let .result(index, source, page, items):
-                    results.append((index, source, page, items))
-                    completed += 1
-                    if deadlineReached,
-                       Date().timeIntervalSince(lastEmission) >= 0.18,
-                       let onPartial {
-                        lastEmission = Date()
-                        onPartial(results.sorted { $0.index < $1.index })
-                    }
-                case .deadline:
-                    deadlineReached = true
-                    lastEmission = Date()
-                    onPartial?(results.sorted { $0.index < $1.index })
-                case .cancelled:
-                    break
-                }
-                if completed >= requests.count {
-                    // Avoid waiting for the unused deadline sleeper after
-                    // every source has already completed.
-                    group.cancelAll()
-                }
-            }
-            return results.sorted { $0.index < $1.index }
+        cancelAfter: TimeInterval? = nil,
+        onPartial: (([SearchSourceCompletion]) -> Void)? = nil
+    ) async -> [SearchSourceCompletion] {
+        guard !requests.isEmpty else { return [] }
+        let mailbox = SearchRoundMailbox(expected: requests.count)
+        for request in requests {
+            startOrJoinSourceTask(
+                poolKey: poolKey, request: request, query: query,
+                channel: channel, gen: gen, mailbox: mailbox)
         }
+
+        let paintTimer: Task<Void, Never>? = firstPaintAfter.map { delay in
+            Task {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(max(0.01, delay) * 1_000_000_000))
+                    mailbox.signal(.firstPaintDeadline)
+                } catch { }
+            }
+        }
+        let waitTimer: Task<Void, Never>? = cancelAfter.map { delay in
+            Task {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(max(0.01, delay) * 1_000_000_000))
+                    mailbox.signal(.blockingDeadline)
+                } catch { }
+            }
+        }
+
+        var completed: [SearchSourceCompletion] = []
+        var firstPaintReached = firstPaintAfter == nil
+        var lastEmission = Date.distantPast
+        roundEvents: for await event in mailbox.stream {
+            if Task.isCancelled || isStale(channel, gen) {
+                mailbox.finish()
+                break roundEvents
+            }
+            switch event {
+            case .result(let completion):
+                completed.append(completion)
+                if firstPaintReached, !completion.items.isEmpty,
+                   Date().timeIntervalSince(lastEmission) >= 0.40,
+                   let onPartial {
+                    lastEmission = Date()
+                    onPartial(completed.sorted { $0.index < $1.index })
+                }
+            case .firstPaintDeadline:
+                firstPaintReached = true
+                onPartial?(completed.sorted { $0.index < $1.index })
+                lastEmission = completed.contains { !$0.items.isEmpty }
+                    ? Date() : .distantPast
+            case .blockingDeadline:
+                // Closing this wait does NOT cancel the source tasks. Their
+                // completion callback writes to the bounded late-result queue.
+                onPartial?(completed.sorted { $0.index < $1.index })
+                mailbox.finish()
+                break roundEvents
+            }
+            if completed.count >= requests.count {
+                mailbox.finish()
+                break roundEvents
+            }
+        }
+        paintTimer?.cancel()
+        waitTimer?.cancel()
+        mailbox.finish()
+        return completed.sorted { $0.index < $1.index }
     }
 
     private func appendBounded(_ items: [VideoItem], to pool: inout PoolEntry) {
@@ -1403,21 +1892,25 @@ final class SearchEngine: @unchecked Sendable {
             ranked, page: page, pageSize: Self.appPageSize)
         guard !pageItems.isEmpty else { return false }
 
+        let oldPageIDs = SearchParser.pageSlice(
+            pool.committedPrefix, page: page, pageSize: Self.appPageSize)
+            .map { SearchParser.identityKey($0) }
+        let newPageIDs = pageItems.map { SearchParser.identityKey($0) }
+        onHasNext?(!pool.hasMoreHosts.isEmpty || ranked.count > page * Self.appPageSize)
+        guard newPageIDs != oldPageIDs else { return false }
+
         let committedCount = min(page * Self.appPageSize, ranked.count)
         if committedCount > pool.committedPrefix.count {
             pool.committedPrefix = Array(ranked.prefix(committedCount))
         }
         pool.didCommitFirstPage = true
-        rememberPool("search-pool-v4|\(query.lowercased())", pool)
-        onHasNext?(!pool.hasMoreHosts.isEmpty || ranked.count > page * Self.appPageSize)
+        rememberPool("search-pool-v7|\(query.lowercased())", pool)
         yield(pageItems)
         return true
     }
 
     private func rankedPool(_ raw: [VideoItem], query: String) -> [VideoItem] {
-        let eligible = raw.filter {
-            isDisplayableResult($0) && SearchParser.relevant($0, query: query)
-        }
+        let eligible = raw.filter(isDisplayableResult)
         let consensus = SearchParser.consensusCounts(eligible)
         let deduped = StableResults.dedupeBatch(eligible, query: query)
         return Array(SearchParser.rankBatch(
@@ -1425,12 +1918,104 @@ final class SearchEngine: @unchecked Sendable {
             .prefix(Self.maxPoolItems))
     }
 
+    private func makeEmptyPoolState() -> PoolEntry {
+        var state = PoolEntry()
+        for source in sources {
+            state.sourceProgress[source.host] = SearchSourceProgress()
+        }
+        return state
+    }
+
+    private func pendingRequests(
+        from state: PoolEntry
+    ) -> [(index: Int, source: SourceDef, page: Int)] {
+        sources.enumerated().compactMap { index, source in
+            let progress = state.sourceProgress[source.host] ?? SearchSourceProgress()
+            guard progress.shouldFetch else { return nil }
+            let page = progress.nextPage
+            // A page-1-only source may be retried after a timeout, but is
+            // never asked for a native page it does not define.
+            if page > 1 && source.pageTemplate == nil { return nil }
+            return (index: index, source: source, page: page)
+        }
+    }
+
+    private func startBackgroundFill(poolKey: String, query: String,
+                                     channel: String, gen: Int,
+                                     initial: PoolEntry) {
+        lock.lock()
+        if let active = backgroundFillTasks[poolKey],
+           active.channel == channel, active.generation == gen {
+            lock.unlock()
+            return
+        } else if let stale = backgroundFillTasks.removeValue(forKey: poolKey) {
+            stale.task.cancel()
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.backgroundFillLoop(
+                poolKey: poolKey, query: query, channel: channel,
+                gen: gen, initial: initial)
+            self.lock.lock()
+            if self.backgroundFillTasks[poolKey]?.channel == channel,
+               self.backgroundFillTasks[poolKey]?.generation == gen {
+                self.backgroundFillTasks.removeValue(forKey: poolKey)
+            }
+            self.lock.unlock()
+        }
+        backgroundFillTasks[poolKey] = ActiveBackgroundFillTask(
+            channel: channel, generation: gen, task: task)
+        lock.unlock()
+    }
+
+    /// Background filling is intentionally independent of the UI's 2/3
+    /// blocking-round caps and 12-second wait. It keeps retrying the same
+    /// native page after failures, then advances successful paginated sources.
+    /// The existing raw-pool, per-page and late-result limits bound memory.
+    private func backgroundFillLoop(poolKey: String, query: String,
+                                     channel: String, gen: Int,
+                                     initial: PoolEntry) async {
+        var state = initial
+        // This budget is intentionally local to this background-fill task.
+        // When the user requests another app page, the next fill starts with
+        // a fresh retry window instead of permanently suppressing this host.
+        var retryWindow = SearchBackgroundRetryWindow(
+            maxAttemptsPerSourcePage: Self.maxBackgroundRetriesPerSourcePage)
+
+        while !Task.isCancelled && !isStale(channel, gen) {
+            guard state.rawItems.count < Self.maxRawPoolItems else { break }
+            let requests = pendingRequests(from: state).filter { request in
+                retryWindow.shouldAttempt(
+                    host: request.source.host, page: request.page)
+            }
+            guard !requests.isEmpty else { break }
+
+            let completed = await fetchRound(
+                query: query, poolKey: poolKey, channel: channel,
+                gen: gen, requests: requests)
+            if Task.isCancelled || isStale(channel, gen) { break }
+            guard !completed.isEmpty else { break }
+
+            for completion in completed {
+                retryWindow.record(completion)
+                apply(completion, to: &state)
+            }
+            // Results that finished just as the blocking turn ended may be
+            // replayed through this round. Cursor guards make duplicates safe.
+            for completion in takeLateSourceResults(poolKey) {
+                apply(completion, to: &state)
+            }
+            rememberPool(poolKey, state)
+            state = pool(poolKey) ?? state
+        }
+    }
+
     /// Public stream yields an application-page slice, never a native
     /// source page or an unbounded merged list.
     func stream(query: String, channel: String = "search", page: Int = 1,
                 onHasNext: ((Bool) -> Void)? = nil) -> AsyncStream<[VideoItem]> {
         let engine = self
-        return AsyncStream { continuation in
+        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let task = Task {
                 await engine.run(query: query, channel: channel, page: max(1, page),
                                  onHasNext: onHasNext) { continuation.yield($0) }
@@ -1451,19 +2036,28 @@ final class SearchEngine: @unchecked Sendable {
             return
         }
 
-        lock.lock()
-        let gen = (gens[channel] ?? 0) + 1
-        gens[channel] = gen
-        lock.unlock()
-
-        // Versioned keys make pre-fix caches ineligible for the new
-        // admission/ranking semantics.
         let normalized = q.lowercased()
-        let poolKey = "search-pool-v4|\(normalized)"
-        let pageKey = "search-v4|\(normalized)#\(page)"
+        let poolKey = "search-pool-v7|\(normalized)"
+        let pageKey = "search-v7|\(normalized)#\(page)"
+
+        // App-page changes for the same query share a generation. A genuinely
+        // different query advances it and cancels only the obsolete query's
+        // background/source tasks.
+        lock.lock()
+        if activeQueries[channel] != normalized {
+            gens[channel] = (gens[channel] ?? 0) + 1
+            activeQueries[channel] = normalized
+        }
+        let gen = gens[channel] ?? 1
+        lock.unlock()
+        cancelObsoleteWork(keepingPoolKey: poolKey,
+                           channel: channel, generation: gen)
+
+        let searchStartedAt = Date()
         var shownCached = false
 
-        // A cached page may paint immediately, but is always revalidated.
+        // A cached page can paint immediately; source-confirmation metadata
+        // is persisted with each item and old cache entries remain fail-closed.
         var cachedPage = cached(pageKey)
         if cachedPage == nil, let disk = await DiskCache.read(key: pageKey) {
             if isStale(channel, gen) { return }
@@ -1478,16 +2072,19 @@ final class SearchEngine: @unchecked Sendable {
             }
         }
 
-        var poolState = pool(poolKey) ?? PoolEntry()
-        // When a later app page is opened after an engine/cache lifecycle
-        // boundary, restore every previously committed app slice in order.
-        // This prevents page 2/3 from drifting when the in-memory pool was
-        // evicted or the app was relaunched.
+        var poolState = pool(poolKey) ?? makeEmptyPoolState()
+        for source in sources where poolState.sourceProgress[source.host] == nil {
+            poolState.sourceProgress[source.host] = SearchSourceProgress()
+        }
+
+        // Restore the exact committed prefix if the in-memory pool was evicted
+        // or the app was relaunched. Do not reapply the old full-term gate:
+        // committed Tier-2 source-confirmed cards are valid cached results.
         if page > 1 && poolState.committedPrefix.isEmpty {
             var restored: [VideoItem] = []
             var restoredIDs = Set<String>()
             for committedPage in 1..<page {
-                let committedKey = "search-v4|\(normalized)#\(committedPage)"
+                let committedKey = "search-v7|\(normalized)#\(committedPage)"
                 var committedEntry = cached(committedKey)
                 if committedEntry == nil,
                    let disk = await DiskCache.read(key: committedKey) {
@@ -1496,91 +2093,90 @@ final class SearchEngine: @unchecked Sendable {
                     remember(committedKey, disk.items)
                 }
                 guard let committedEntry else { break }
-                // Preserve stored order; only revalidate admission/displayability.
-                let valid = committedEntry.items.filter {
-                    isDisplayableResult($0) && SearchParser.relevant($0, query: q)
-                }
-                for item in valid {
+                for item in committedEntry.items where isDisplayableResult(item) {
                     let identity = SearchParser.identityKey(item)
-                    if restoredIDs.insert(identity).inserted {
-                        restored.append(item)
-                    }
+                    if restoredIDs.insert(identity).inserted { restored.append(item) }
                 }
             }
             poolState.committedPrefix = restored
             poolState.didCommitFirstPage = !restored.isEmpty
         }
+
+        // Merge completions from requests that outlived a previous page's
+        // blocking wait. Source progress advances only for a real result or
+        // an explicitly empty/fallback response; timeouts keep the same page.
+        for completion in takeLateSourceResults(poolKey) {
+            apply(completion, to: &poolState)
+        }
+
         if !poolState.loadedPageOne {
-            let requests = sources.enumerated().map {
-                (index: $0.offset, source: $0.element, page: 1)
-            }
-            // Make app-page expansion availability known before the first
-            // paint; page 1 may be opened while the remaining round finishes.
-            poolState.hasMoreHosts = Set(sources.compactMap {
-                $0.pageTemplate == nil ? nil : $0.host
-            })
-            let didEmit = await fetchRound(
-                query: q, channel: channel, gen: gen, requests: requests,
+            let requests = pendingRequests(from: poolState)
+            let completed = await fetchRound(
+                query: q, poolKey: poolKey, channel: channel, gen: gen,
+                requests: requests,
                 firstPaintAfter: Self.firstPaintDeadline,
+                cancelAfter: max(0.05, Self.maxSearchDuration
+                    - Date().timeIntervalSince(searchStartedAt)),
                 onPartial: { partial in
                     guard !self.isStale(channel, gen) else { return }
-                    let incoming = partial.flatMap { $0.items }
-                    if self.commitProgress(&poolState, query: q, page: page,
-                                      additional: incoming,
-                                      onHasNext: onHasNext, yield: yield) {
+                    let incoming = partial.flatMap(\.items)
+                    if self.commitProgress(
+                        &poolState, query: q, page: page,
+                        additional: incoming, onHasNext: onHasNext, yield: yield) {
                         shownCached = true
                     }
                 })
             if isStale(channel, gen) { return }
-            poolState.loadedPageOne = true
-            for result in didEmit {
-                poolState.sourcePages[result.source.host] = 1
-                appendBounded(result.items, to: &poolState)
+            for completion in completed { apply(completion, to: &poolState) }
+            for completion in takeLateSourceResults(poolKey) {
+                apply(completion, to: &poolState)
             }
+            // Mark the first-page round as scheduled, not all sources as
+            // successful. Any timeout remains pending at native page 1.
+            poolState.loadedPageOne = true
             rememberPool(poolKey, poolState)
         }
 
         var ranked = rankedPool(poolState.rawItems, query: q)
         let requiredCount = page * Self.appPageSize
         var nativeRounds = 1
-
         if poolState.didCommitFirstPage {
             ranked = SearchParser.preserveCommittedPrefix(
                 ranked, prefix: poolState.committedPrefix)
         }
 
-        // App page 1 gets one native expansion round at most. Later app
-        // pages can extend farther, but every round remains bounded by the
-        // source-page maximum and by the raw-pool memory ceiling.
-        let roundLimit = page == 1 ? Self.maxPageOneRounds : Self.maxNativePages
+        // These limits govern only how long this UI turn blocks. Any source
+        // request not completed by the deadline remains alive in the task
+        // registry and can be joined by background fill or the next app page.
+        let roundLimit = page == 1
+            ? Self.maxPageOneRounds : Self.maxNativeRoundsPerAppPage
         while ranked.count < requiredCount,
               !poolState.hasMoreHosts.isEmpty,
               nativeRounds < roundLimit,
+              Date().timeIntervalSince(searchStartedAt) < Self.maxSearchDuration,
               !isStale(channel, gen) {
-            let requests: [(index: Int, source: SourceDef, page: Int)] =
-                sources.enumerated().compactMap { index, source in
-                    guard poolState.hasMoreHosts.contains(source.host),
-                          source.pageTemplate != nil else { return nil }
-                    let nextPage = (poolState.sourcePages[source.host] ?? 1) + 1
-                    return (index: index, source: source, page: nextPage)
-                }
-            if requests.isEmpty { poolState.hasMoreHosts = []; break }
-            let round = await fetchRound(query: q, channel: channel,
-                                         gen: gen, requests: requests)
+            let requests = pendingRequests(from: poolState)
+            guard !requests.isEmpty else { break }
+
+            let round = await fetchRound(
+                query: q, poolKey: poolKey, channel: channel, gen: gen,
+                requests: requests,
+                firstPaintAfter: Self.firstPaintDeadline,
+                cancelAfter: max(0.05, Self.maxSearchDuration
+                    - Date().timeIntervalSince(searchStartedAt)),
+                onPartial: { partial in
+                    guard !self.isStale(channel, gen) else { return }
+                    let incoming = partial.flatMap(\.items)
+                    if self.commitProgress(
+                        &poolState, query: q, page: page,
+                        additional: incoming, onHasNext: onHasNext, yield: yield) {
+                        shownCached = true
+                    }
+                })
             if isStale(channel, gen) { return }
-            var returnedHosts = Set<String>()
-            for result in round {
-                returnedHosts.insert(result.source.host)
-                poolState.sourcePages[result.source.host] = result.page
-                if result.items.isEmpty {
-                    poolState.hasMoreHosts.remove(result.source.host)
-                } else {
-                    appendBounded(result.items, to: &poolState)
-                }
-            }
-            // Failed/cancelled requests must not spin forever.
-            for request in requests where !returnedHosts.contains(request.source.host) {
-                poolState.hasMoreHosts.remove(request.source.host)
+            for completion in round { apply(completion, to: &poolState) }
+            for completion in takeLateSourceResults(poolKey) {
+                apply(completion, to: &poolState)
             }
             nativeRounds += 1
             rememberPool(poolKey, poolState)
@@ -1596,14 +2192,16 @@ final class SearchEngine: @unchecked Sendable {
             ranked, prefix: poolState.committedPrefix)
         let pageItems = SearchParser.pageSlice(
             ranked, page: page, pageSize: Self.appPageSize)
-        // Commit every app page reached, not just page 1. Later native source
-        // pages may improve ordering only in the unseen tail.
+
+        // Commit exactly the visible prefix. Future arrivals are globally
+        // ranked only in the unseen tail and cannot reshuffle visited pages.
         let committedCount = min(page * Self.appPageSize, ranked.count)
         if committedCount > poolState.committedPrefix.count {
             poolState.committedPrefix = Array(ranked.prefix(committedCount))
         }
         poolState.didCommitFirstPage = true
         rememberPool(poolKey, poolState)
+
         let hasNext = ranked.count > page * Self.appPageSize
             || !poolState.hasMoreHosts.isEmpty
         onHasNext?(hasNext)
@@ -1615,10 +2213,25 @@ final class SearchEngine: @unchecked Sendable {
         } else if !shownCached {
             yield([])
         }
+
+        // The background filler is not constrained by this turn's 2/3-round
+        // cap or 12-second wait. It is bounded by the query pool and per-source
+        // page caps, and leaves its results in the persistent unseen tail.
+        startBackgroundFill(
+            poolKey: poolKey, query: q, channel: channel,
+            gen: gen, initial: poolState)
     }
 
     func clearCache() async {
         lock.lock()
+        for channel in Array(gens.keys) { gens[channel, default: 0] += 1 }
+        let sourceWork = sourceTasks.values.map(\.task)
+        let fillWork = backgroundFillTasks.values.map(\.task)
+        sourceTasks.removeAll()
+        backgroundFillTasks.removeAll()
+        activeQueries.removeAll()
+        lateSourceResults.removeAll()
+        lateSourceItemCounts.removeAll()
         mem = [:]
         memOrder = []
         pools = [:]
@@ -1626,6 +2239,8 @@ final class SearchEngine: @unchecked Sendable {
         sourcePageCumulative = [:]
         cumulativeOrder = []
         lock.unlock()
+        sourceWork.forEach { $0.cancel() }
+        fillWork.forEach { $0.cancel() }
         await DiskCache.clear()
     }
 }

@@ -68,8 +68,16 @@ static func main() async {
 eq("search request concurrency is 24", kMaxConcurrentPageRequests, 24)
 eq("thumbnail request concurrency is isolated", kMaxConcurrentImageRequests, 6)
 eq("progressive first paint deadline", SearchEngine.firstPaintDeadline, 2.5)
-eq("app page size", SearchEngine.appPageSize, 30)
+eq("app page size", SearchEngine.appPageSize, 60)
 eq("page one native expansions are capped", SearchEngine.pageOneExpansionRounds, 1)
+eq("later page native expansion rounds are capped", SearchEngine.maxNativeRoundsPerAppPage, 3)
+eq("search has a hard wall-clock budget", SearchEngine.maxSearchDuration, 12)
+eq("search request timeout", SearchEngine.sourceRequestTimeout, 3)
+eq("search queue wait timeout", SearchEngine.sourceQueueTimeout, 3)
+eq("allpornstream mirror batch has a hard deadline", ApsMirrorFilter.verificationDeadline, 3)
+eq("allpornstream candidate timeout is bounded", ApsMirrorFilter.perItemTimeout, 2.2)
+eq("allpornstream verification concurrency is bounded", ApsMirrorFilter.maxConcurrentVerifications, 8)
+eq("allpornstream verdict cache is bounded", ApsMirrorFilter.maxCachedVerdicts, 240)
 eq("raw search pool has a hard ceiling", SearchEngine.maxRawPoolItems, 2_400)
 eq("source page results are bounded before merge", SearchEngine.maxSourcePageItems, 80)
 
@@ -137,7 +145,9 @@ let nameRanked = SearchParser.rankBatch([
 ], query: "Valerica Steele")
 eq("exact full name beats split generic hits",
    nameRanked.first?.title, "Valerica Steele official scene")
-eq("surname-only intruder is removed", nameRanked.count, 3)
+eq("partial-name candidates remain admitted in Tier 2", nameRanked.count, 4)
+eq("surname-only intruder is penalized to the tail",
+   nameRanked.last?.title, "Mia Steele special")
 
 let metadataRanked = SearchParser.rankBatch([
     v("Generic interview", channel: "Valerica Steele"),
@@ -174,7 +184,10 @@ let coverage = SearchParser.rankBatch([
 eq("exact two-word phrase first", coverage.first?.title, "Hijabi feet worship")
 eq("split-field both-term match second", coverage.dropFirst().first?.title,
    "Split terms scene")
-eq("partial and zero-term candidates rejected", coverage.count, 2)
+eq("Tier 2 one-term candidates follow Tier 1", coverage.count, 4)
+eq("partial-only candidates are after every full-evidence candidate",
+   coverage.dropFirst(2).map { $0.title },
+   ["Hijabi only here", "Feet only here"])
 eq("termCoverage feet/foot synonym",
    SearchParser.termCoverage(v("Hijabi foot worship"), query: "hijabi feet"), 2)
 
@@ -192,38 +205,38 @@ eq("cached seed revalidates relevance",
 
 // Stable source tie-breaking is independent of task completion order; a
 // global pool is sliced only after ranking.
-let globalPool = (0..<65).map { i in
+let globalPool = (0..<125).map { i in
     v("Valerica Steele video \(i)", url: "https://pool.example.com/video/\(i)")
 }
 let globallyRanked = SearchParser.rankBatch(globalPool, query: "Valerica Steele")
 let appPage1 = SearchParser.pageSlice(globallyRanked, page: 1)
 let appPage2 = SearchParser.pageSlice(globallyRanked, page: 2)
 let appPage3 = SearchParser.pageSlice(globallyRanked, page: 3)
-eq("app page 1 is 30", appPage1.count, 30)
-eq("app page 2 is next 30 from same pool", appPage2.count, 30)
+eq("app page 1 is 60", appPage1.count, 60)
+eq("app page 2 is next 60 from same pool", appPage2.count, 60)
 eq("app page 3 is remainder", appPage3.count, 5)
-eq("page 2 starts at global rank 31", appPage2.first?.title,
-   globallyRanked[30].title)
-check("app pages do not overlap",
-      Set((appPage1 + appPage2 + appPage3).map { $0.key }).count == 65)
+eq("page 2 starts at global rank 61", appPage2.first?.title,
+   globallyRanked[60].title)
+check("60-item app pages do not overlap",
+      Set((appPage1 + appPage2 + appPage3).map { $0.key }).count == 125)
 
 // Late source-page results can improve the unseen tail, but may not reorder
 // pages that have already been committed to the UI.
-let committedPage1 = Array(globallyRanked.prefix(30))
-let committedPage2 = Array(globallyRanked.prefix(60))
+let committedPage1 = Array(globallyRanked.prefix(60))
+let committedPage2 = Array(globallyRanked.prefix(120))
 let expandedPool = SearchParser.rankBatch(globalPool + [
     v("Valerica Steele late exact", url: "https://late.example.com/late")
 ], query: "Valerica Steele")
 let stableAfterLateFetch = SearchParser.preserveCommittedPrefix(
     expandedPool, prefix: committedPage2)
 eq("late fetch preserves committed page 1",
-   Array(stableAfterLateFetch.prefix(30)).map { $0.key },
+   Array(stableAfterLateFetch.prefix(60)).map { $0.key },
    committedPage1.map { $0.key })
 eq("late fetch preserves committed page 2",
-   Array(stableAfterLateFetch.dropFirst(30).prefix(30)).map { $0.key },
-   Array(committedPage2.dropFirst(30)).map { $0.key })
+   Array(stableAfterLateFetch.dropFirst(60).prefix(60)).map { $0.key },
+   Array(committedPage2.dropFirst(60)).map { $0.key })
 check("late exact match enters only unseen tail",
-      stableAfterLateFetch.dropFirst(60).contains {
+      stableAfterLateFetch.dropFirst(120).contains {
           $0.title == "Valerica Steele late exact"
       })
 eq("page 3 excludes committed identities",
@@ -244,6 +257,132 @@ let consensusRanked = SearchParser.rankBatch(
 check("consensus boosts matching item without overriding exactness",
       consensusRanked.allSatisfy { SearchParser.relevant($0, query: "Valerica Steele") })
 
+// Tier-2 source confirmation: a clean page for this exact query may
+// return a generic card when another card on the same page supplies a term
+// signal. It must rank after every Tier-1 full-evidence item.
+let tierOne = v("Valerica Steele exact result", url: "https://tier.example/1")
+let tierTwoPartial = v("Valerica interview", url: "https://tier.example/2")
+let tierTwoSourceConfirmed = v("Generic card from query response",
+    url: "https://tier.example/3")
+    .withSourceQueryConfirmation(SearchParser.queryConfirmationKey("Valerica Steele"))
+let tiered = SearchParser.rankBatch(
+    [tierTwoSourceConfirmed, tierTwoPartial, tierOne],
+    query: "Valerica Steele")
+eq("Tier 1 full evidence ranks first", tiered.first?.title,
+   "Valerica Steele exact result")
+eq("Tier 2 contains partial and same-query-confirmed cards",
+   tiered.dropFirst().map { $0.title },
+   ["Valerica interview", "Generic card from query response"])
+eq("gibberish with no term evidence or source confirmation returns zero",
+   SearchParser.rankBatch([
+       v("Generic card"), v("Another random title")
+   ], query: "xqzvkwjplm").count, 0)
+let staleQueryConfirmation = v("Generic cached card")
+    .withSourceQueryConfirmation(SearchParser.queryConfirmationKey("Valerica Steele"))
+eq("source confirmation cannot leak into a different query",
+   SearchParser.admissionTier(staleQueryConfirmation, query: "xqzvkwjplm"), nil as Int?)
+
+// A timeout is retryable, not an exhausted/removed source. A later native
+// page-1 success advances the cursor and contributes its video.
+let slowSource = buildSources().first { $0.pageTemplate != nil }!
+var slowProgress = SearchSourceProgress()
+eq("timed-out source initially requests native page 1", slowProgress.nextPage, 1)
+check("timeout remains retryable",
+      slowProgress.apply(.retryableFailure, page: 1, hasPageTemplate: true))
+check("timed-out source remains in has-more work", slowProgress.shouldFetch)
+eq("timeout does not advance native page", slowProgress.nextPage, 1)
+let lateVideo = v("Valerica Steele from slow source",
+                  url: "https://slow.example/video/late")
+check("late native page-1 result is accepted",
+      slowProgress.apply(.results([lateVideo]), page: 1,
+                         hasPageTemplate: slowSource.pageTemplate != nil))
+eq("late result advances source cursor", slowProgress.nextPage, 2)
+let pageOneOnlySource = buildSources().first { $0.pageTemplate == nil }!
+var pageOneOnlyProgress = SearchSourceProgress()
+check("page-one-only timeout remains retryable",
+      pageOneOnlyProgress.apply(.retryableFailure, page: 1,
+                                hasPageTemplate: false)
+        && pageOneOnlyProgress.shouldFetch && pageOneOnlyProgress.nextPage == 1)
+check("page-one-only late success exhausts only after contribution",
+      pageOneOnlyProgress.apply(.results([lateVideo]), page: 1,
+                                hasPageTemplate: pageOneOnlySource.pageTemplate != nil)
+        && !pageOneOnlyProgress.shouldFetch)
+check("late video contributes to ranked pool",
+      SearchParser.rankBatch([lateVideo], query: "Valerica Steele")
+        .contains { $0.key == lateVideo.key })
+var cancelledProgress = SearchSourceProgress()
+check("cancelled source remains pending for retry",
+      !cancelledProgress.apply(.cancelled, page: 1, hasPageTemplate: true)
+        && cancelledProgress.shouldFetch)
+var emptyProgress = SearchSourceProgress()
+check("genuinely empty source is exhausted",
+      emptyProgress.apply(.empty, page: 1, hasPageTemplate: true)
+        && !emptyProgress.shouldFetch)
+
+// Retry budgets are local to one background-fill run. Two failures stop that
+// run from spinning, but a later app-page request receives a fresh budget.
+var retryWindow = SearchBackgroundRetryWindow(maxAttemptsPerSourcePage: 2)
+check("background retry window initially allows timed-out source",
+      retryWindow.shouldAttempt(host: slowSource.host, page: 1))
+let retryFailure = SearchSourceCompletion(
+    index: 0, source: slowSource, page: 1, outcome: .retryableFailure)
+retryWindow.record(retryFailure)
+retryWindow.record(retryFailure)
+eq("background retry window caps attempts per run",
+   retryWindow.failureCount(host: slowSource.host, page: 1), 2)
+check("background retry window stops after per-run cap",
+      !retryWindow.shouldAttempt(host: slowSource.host, page: 1))
+let nextAppPageRetryWindow = SearchBackgroundRetryWindow(
+    maxAttemptsPerSourcePage: SearchEngine.maxBackgroundRetriesPerSourcePage)
+var repeatedlySlowProgress = SearchSourceProgress()
+_ = repeatedlySlowProgress.apply(.retryableFailure, page: 1,
+                                 hasPageTemplate: true)
+_ = repeatedlySlowProgress.apply(.retryableFailure, page: 1,
+                                 hasPageTemplate: true)
+check("next app page gets a fresh retry window for same native page",
+      nextAppPageRetryWindow.shouldAttempt(host: slowSource.host, page: 1))
+eq("next app page retries same native page after repeated timeouts",
+   repeatedlySlowProgress.nextPage, 1)
+
+// A later Tier-1 arrival may improve only the unseen tail once page 1 has
+// been committed; the already shown page must remain byte-for-byte stable.
+let committedPartialPage = (0..<60).map { index in
+    v("Valerica partial result \(index)",
+      url: "https://partial.example/\(index)")
+}
+let committedStable = SearchParser.preserveCommittedPrefix(
+    SearchParser.rankBatch(committedPartialPage + [lateVideo],
+                           query: "Valerica Steele"),
+    prefix: committedPartialPage)
+eq("late Tier 1 never reorders committed page 1",
+   SearchParser.pageSlice(committedStable, page: 1).map { $0.key },
+   committedPartialPage.map { $0.key })
+check("timed-out source result is appended to unseen tail",
+      committedStable.dropFirst(60).contains {
+          $0.key == lateVideo.key
+      })
+
+// The same source-page confirmation helper used by the live fetch path
+// retains generic cards only when that exact response has some query signal
+// and no fallback marker was detected.
+let confirmedPage = SearchParser.confirmedQueryPageItems([
+    v("Valerica scene", url: "https://response.example/1"),
+    v("Generic card from same search response", url: "https://response.example/2")
+], query: "Valerica Steele")
+eq("clean exact-query page retains its generic Tier-2 sibling",
+   confirmedPage.count, 2)
+check("generic sibling receives source confirmation",
+      confirmedPage.last?.sourceQueryConfirmation
+        == SearchParser.queryConfirmationKey("Valerica Steele"))
+eq("fallback-marked page cannot source-confirm Tier 2",
+   SearchParser.confirmedQueryPageItems([
+       v("Valerica scene"), v("Generic card")
+   ], query: "Valerica Steele", hasFallbackMarkers: true).count, 0)
+eq("signal-free gibberish source page confirms nothing",
+   SearchParser.confirmedQueryPageItems([
+       v("Generic card"), v("Another random title")
+   ], query: "xqzvkwjplm").count, 0)
+
 // MARK: - Duration parsing
 
 eq("duration 12:46", parseDuration("12:46"), 766)
@@ -258,6 +397,13 @@ eq("duration in text", parseDuration("HD 08:20 views"), 500)
 
 // MARK: - Sources (sources_test.dart + pagination_test.dart)
 
+eq("app page size remains 60", SearchEngine.appPageSize, 60)
+eq("first paint remains progressive", SearchEngine.firstPaintDeadline, 2.5)
+eq("page 1 has two blocking rounds maximum", 1 + SearchEngine.pageOneExpansionRounds, 2)
+eq("later app pages have three blocking rounds maximum",
+   SearchEngine.maxNativeRoundsPerAppPage, 3)
+eq("blocking search hard stop remains 12 seconds",
+   SearchEngine.maxSearchDuration, 12.0)
 eq("46 sources", kSources.count, 46)
 eq("43 page templates", kSources.filter { $0.pageTemplate != nil }.count, 43)
 for s in kSources {
@@ -349,6 +495,13 @@ eq("json round-trip title", decoded.title, item.title)
 eq("json round-trip seconds", decoded.seconds, 754)
 eq("json round-trip channel", decoded.channel, "Chan")
 eq("json score not persisted", decoded.score, 0)
+let confirmedCodable = item.withSourceQueryConfirmation(
+    SearchParser.queryConfirmationKey("Valerica Steele"))
+let confirmedRoundTrip = try! JSONDecoder().decode(
+    VideoItem.self, from: JSONEncoder().encode(confirmedCodable))
+eq("query confirmation persists through cache encoding",
+   confirmedRoundTrip.sourceQueryConfirmation,
+   SearchParser.queryConfirmationKey("Valerica Steele"))
 let dartLong = try! JSONDecoder().decode(
     VideoItem.self,
     from: Data(#"{"title":"X","url":"https://e.com/1","thumb":"https://e.com/t.jpg","duration":"12:34"}"#.utf8))
@@ -478,15 +631,17 @@ eq("irrelevant generic keyword candidates are filtered",
    validFeet.map { $0.title },
    ["Beautiful feet worship", "Foot massage session"])
 
-eq("multiword query requires both terms",
+eq("multiword parser admits partial evidence without inventing no-signal hits",
    SearchParser.parse(body: page([
        card("Diva with a luxurious body", "diva-luxurious-body"),
        card("Nisrin interview session", "nisrin-interview"),
        card("Nisrin meets the diva", "nisrin-meets-diva"),
        card("Diva Nisrin special", "diva-nisrin-special"),
+       card("Unrelated cooking video", "cooking-video"),
    ]), pageUrl: "https://example.com/search/diva-nisrin",
    query: "diva nisrin").map { $0.title },
-   ["Nisrin meets the diva", "Diva Nisrin special"])
+   ["Diva with a luxurious body", "Nisrin interview session",
+    "Nisrin meets the diva", "Diva Nisrin special"])
 
 let metadataCard = """
 <div class="card">
