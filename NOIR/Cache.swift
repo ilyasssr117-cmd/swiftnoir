@@ -2,10 +2,9 @@ import Foundation
 import UIKit
 import ImageIO
 
-// Port of cache.dart: disk search cache (stale-while-revalidate),
-// thumbnail cache bounded in count (600) and age (14 days) and
-// downsampled on disk, cache-size accounting scoped to exactly the
-// directories Clear Cache can delete.
+// Search snapshots use stale-while-revalidate. Thumbnail memory is
+// cost-bounded; disk images are downsampled, byte/file capped and aged.
+// Cache-size accounting is scoped to the directories Clear Cache deletes.
 
 private func cacheBaseDirs() -> [URL] {
     let fm = FileManager.default
@@ -160,23 +159,61 @@ enum DiskCache {
     }
 }
 
-// MARK: - Thumbnail cache (memory + disk, downsampled)
+// MARK: - Thumbnail cache (progressive, memory + bounded disk)
 
-/// Bounded in count (600) and age (14 days), resized on disk so a
-/// 1280px poster is not decoded again and again at full size.
+/// ImageIO incremental source: large JPEGs can produce a small preview as
+/// network chunks arrive, before the final 2x/3x cell-sized decode.
+private final class IncrementalThumbDecoder: @unchecked Sendable {
+    private let source = CGImageSourceCreateIncremental(nil)
+    private let lock = NSLock()
+    private var lastDecodedBytes = 0
+
+    func preview(_ data: Data, maxPixel: Int) -> UIImage? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard data.count >= lastDecodedBytes + 48 * 1024,
+              let source else { return nil }
+        lastDecodedBytes = data.count
+        CGImageSourceUpdateData(source, data as CFData, false)
+        guard CGImageSourceGetCount(source) > 0 else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(240, max(120, maxPixel / 3)),
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}
+
+/// Decodes only to the requested display-pixel size. Memory is cost-bounded
+/// and disk is bounded by both age, file count and aggregate bytes.
 final class ImageCache: @unchecked Sendable {
     static let shared = ImageCache()
 
     private let memory = NSCache<NSString, UIImage>()
     private let lock = NSLock()
     private var flights: [String: Task<UIImage?, Never>] = [:]
-    private let maxObjects = 600
+    private var subscribers: [String: Set<UUID>] = [:]
+    private var previewHandlers: [String: [UUID: @Sendable (UIImage) -> Void]] = [:]
+    private let maxObjects = 180
+    private let memoryCostLimit = 64 * 1024 * 1024
+    private let diskByteLimit: Int64 = 128 * 1024 * 1024
+    private let diskFileLimit = 180
     private let stalePeriod: TimeInterval = 14 * 24 * 3600
-    /// Downsample bound (widgets render thumbs at memWidth 720).
-    private let maxPixel: CGFloat = 720
+    private var memoryWarningObserver: NSObjectProtocol?
 
     private init() {
         memory.countLimit = maxObjects
+        memory.totalCostLimit = memoryCostLimit
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil, queue: nil) { [weak self] _ in
+                self?.memory.removeAllObjects()
+            }
+        pruneDisk()
     }
 
     private func dir() -> URL? {
@@ -187,105 +224,201 @@ final class ImageCache: @unchecked Sendable {
         return d
     }
 
-    private func fileURL(_ url: String) -> URL? {
-        dir()?.appendingPathComponent(DiskCache.fileName(url) + ".img")
+    private func cacheKey(_ url: String, maxPixel: Int) -> String {
+        let bucket = min(1024, max(180, ((maxPixel + 63) / 64) * 64))
+        return "\(url)|px=\(bucket)"
     }
 
-    func image(url: String, referer: String) async -> UIImage? {
-        if let hit = memory.object(forKey: url as NSString) { return hit }
+    private func fileURL(_ key: String) -> URL? {
+        dir()?.appendingPathComponent(DiskCache.fileName(key) + ".img")
+    }
+
+    private func cost(_ image: UIImage) -> Int {
+        guard let cg = image.cgImage else { return Int(image.size.width * image.size.height * 4) }
+        return cg.bytesPerRow * cg.height
+    }
+
+    private func cache(_ image: UIImage, key: String) {
+        memory.setObject(image, forKey: key as NSString, cost: cost(image))
+    }
+
+    func image(
+        url: String, referer: String, targetMaxPixel: Int = 600,
+        onPreview: (@Sendable (UIImage) -> Void)? = nil
+    ) async -> UIImage? {
+        let key = cacheKey(url, maxPixel: targetMaxPixel)
+        if let hit = memory.object(forKey: key as NSString) {
+            onPreview?(hit)
+            return hit
+        }
+
+        let subscriber = UUID()
         lock.lock()
-        if let flight = flights[url] {
-            lock.unlock()
-            return await flight.value
+        let task: Task<UIImage?, Never>
+        if let existing = flights[key] {
+            task = existing
+        } else {
+            task = Task { [self] in
+                let loaded = await load(url: url, referer: referer,
+                                        key: key, targetMaxPixel: targetMaxPixel)
+                lock.lock()
+                flights.removeValue(forKey: key)
+                lock.unlock()
+                return loaded
+            }
+            flights[key] = task
         }
-        let task = Task<UIImage?, Never> { [self] in
-            let img = await load(url: url, referer: referer)
-            lock.lock()
-            flights.removeValue(forKey: url)
-            lock.unlock()
-            return img
+        subscribers[key, default: []].insert(subscriber)
+        if let onPreview {
+            previewHandlers[key, default: [:]][subscriber] = onPreview
         }
-        flights[url] = task
         lock.unlock()
-        return await task.value
+
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            self.removeSubscriber(subscriber, key: key)
+        }
+        removeSubscriber(subscriber, key: key)
+        return result
     }
 
-    private func load(url: String, referer: String) async -> UIImage? {
-        // Disk first (age-bounded).
-        if let f = fileURL(url),
+    private func removeSubscriber(_ id: UUID, key: String) {
+        var cancel: Task<UIImage?, Never>?
+        lock.lock()
+        if subscribers[key]?.remove(id) != nil {
+            previewHandlers[key]?.removeValue(forKey: id)
+            if subscribers[key]?.isEmpty == true {
+                subscribers.removeValue(forKey: key)
+                previewHandlers.removeValue(forKey: key)
+                cancel = flights.removeValue(forKey: key)
+            }
+        }
+        lock.unlock()
+        cancel?.cancel()
+    }
+
+    private func publishPreview(_ image: UIImage, key: String) {
+        lock.lock()
+        let handlers = previewHandlers[key].map { Array($0.values) } ?? []
+        lock.unlock()
+        for handler in handlers { handler(image) }
+    }
+
+    private func load(url: String, referer: String, key: String,
+                      targetMaxPixel: Int) async -> UIImage? {
+        if let f = fileURL(key),
            let attrs = try? FileManager.default.attributesOfItem(atPath: f.path),
            let modified = attrs[.modificationDate] as? Date,
            Date().timeIntervalSince(modified) < stalePeriod,
-           let data = try? Data(contentsOf: f),
-           let img = downsample(data) {
-            memory.setObject(img, forKey: url as NSString)
-            return img
+           let data = try? Data(contentsOf: f, options: .mappedIfSafe),
+           let image = downsample(data, maxPixel: targetMaxPixel) {
+            cache(image, key: key)
+            return image
         }
-        // Image gate, not the search page gate (Dart
-        // CachedNetworkImage likewise bypasses _pageGate). Bounded
-        // retry: a stalled host must not hold a black card for the
-        // full 15s — 8s, then one retry without the referer (some
-        // CDNs 403 the page referer but serve the image bare).
-        var data = await Net.getImageBytes(url, referer: referer,
-                                           timeout: 8,
-                                           maxBytes: 8 * 1024 * 1024)
-        if data == nil {
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            data = await Net.getImageBytes(url, referer: "",
-                                           timeout: 8,
-                                           maxBytes: 8 * 1024 * 1024)
+
+        // One bounded retry for transient CDN/Referer failures. Each request
+        // emits ImageIO previews at 48KB increments; the final decode is
+        // capped to the cell's physical pixel size.
+        for attempt in 0..<2 {
+            if Task.isCancelled { return nil }
+            let decoder = IncrementalThumbDecoder()
+            let data = await Net.getImageBytes(
+                url, referer: attempt == 0 ? referer : "", timeout: 5,
+                maxBytes: 8 * 1024 * 1024,
+                onProgress: { [weak self] bytes in
+                    Task.detached(priority: .utility) {
+                        guard let preview = decoder.preview(
+                            bytes, maxPixel: targetMaxPixel) else { return }
+                        self?.publishPreview(preview, key: key)
+                    }
+                })
+            if Task.isCancelled { return nil }
+            if let data, let image = downsample(data, maxPixel: targetMaxPixel) {
+                if let file = fileURL(key),
+                   let jpeg = image.jpegData(compressionQuality: 0.84) {
+                    try? jpeg.write(to: file, options: .atomic)
+                    pruneDisk()
+                }
+                cache(image, key: key)
+                return image
+            }
+            if attempt == 0 {
+                try? await Task.sleep(nanoseconds: 180_000_000)
+            }
         }
-        guard let data, let img = downsample(data) else { return nil }
-        // Store the downsampled JPEG, not the original poster.
-        if let f = fileURL(url), let jpeg = img.jpegData(compressionQuality: 0.85) {
-            try? jpeg.write(to: f)
-            pruneDisk()
-        }
-        memory.setObject(img, forKey: url as NSString)
-        return img
+        return nil
     }
 
-    private func downsample(_ data: Data) -> UIImage? {
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else {
-            return UIImage(data: data)
+    private func downsample(_ data: Data, maxPixel: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return nil // never fall back to a full-resolution UIImage(data:) decode
         }
-        let opts: [CFString: Any] = [
+        let px = CGFloat(min(1024, max(180, maxPixel)))
+        let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceThumbnailMaxPixelSize: px,
             kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: true,
         ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
-        else { return UIImage(data: data) }
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, options as CFDictionary) else { return nil }
         return UIImage(cgImage: cg)
     }
 
+    /// Prefetch only the next visible-screen window. The caller's SwiftUI
+    /// task owns cancellation; when all cell/prefetch subscribers disappear,
+    /// the underlying URLSession task is cancelled through Net.
+    func prefetch(_ videos: [VideoItem], targetMaxPixel: Int = 600) async {
+        await withTaskGroup(of: Void.self) { group in
+            for video in videos.prefix(16) {
+                group.addTask {
+                    let ref = video.referer.isEmpty ? video.url : video.referer
+                    _ = await self.image(url: video.thumb, referer: ref,
+                                         targetMaxPixel: targetMaxPixel)
+                }
+            }
+            await group.waitForAll()
+        }
+    }
+
     private func pruneDisk() {
-        guard let d = dir(),
+        guard let directory = dir(),
               let files = try? FileManager.default.contentsOfDirectory(
-                at: d, includingPropertiesForKeys: [.contentModificationDateKey])
+                at: directory, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])
         else { return }
         let now = Date()
-        var live: [(URL, Date)] = []
-        for f in files {
-            let modified = (try? f.resourceValues(
-                forKeys: [.contentModificationDateKey]).contentModificationDate)
-                ?? .distantPast
+        var live: [(url: URL, modified: Date, size: Int64)] = []
+        for file in files {
+            let values = try? file.resourceValues(
+                forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let modified = values?.contentModificationDate ?? .distantPast
+            let size = Int64(values?.fileSize ?? 0)
             if now.timeIntervalSince(modified) >= stalePeriod {
-                try? FileManager.default.removeItem(at: f)
+                try? FileManager.default.removeItem(at: file)
             } else {
-                live.append((f, modified))
+                live.append((file, modified, size))
             }
         }
-        if live.count > maxObjects {
-            for (f, _) in live.sorted(by: { $0.1 < $1.1 })
-                .prefix(live.count - maxObjects) {
-                try? FileManager.default.removeItem(at: f)
-            }
+        var bytes = live.reduce(Int64(0)) { $0 + $1.size }
+        var count = live.count
+        for entry in live.sorted(by: { $0.modified < $1.modified }) {
+            if bytes <= diskByteLimit && count <= diskFileLimit { break }
+            try? FileManager.default.removeItem(at: entry.url)
+            bytes -= entry.size
+            count -= 1
         }
     }
 
     func clear() async {
+        lock.lock()
+        let tasks = Array(flights.values)
+        flights = [:]
+        subscribers = [:]
+        previewHandlers = [:]
+        lock.unlock()
+        tasks.forEach { $0.cancel() }
         memory.removeAllObjects()
         if let d = dir(),
            let files = try? FileManager.default.contentsOfDirectory(

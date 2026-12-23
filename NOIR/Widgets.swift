@@ -76,34 +76,27 @@ struct Wordmark: View {
     }
 }
 
-/// Thumbnail with placeholder / error states and a soft fade-in.
-/// Dart: CachedNetworkImage, cover fit, decode at display width,
-/// fadeIn 180ms, placeholder surface2, error surface2 + play-rect 28.
+/// Thumbnail pipeline: matte skeleton -> incremental ImageIO preview ->
+/// cell-sized final decode. The image is always an overlay, so loading
+/// never changes the card's aspect ratio or row height.
 struct VideoThumb: View {
     var video: VideoItem
+    var targetMaxPixel: Int = 600
     @State private var image: UIImage?
+    @State private var preview: UIImage?
     @State private var failed = false
     @State private var pulsing = false
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.noirTabActive) private var tabActive
+
+    private var shownImage: UIImage? { image ?? preview }
 
     var body: some View {
-        // The placeholder colour defines the layout: it fills whatever
-        // frame the caller proposes (aspectRatio(16/9, .fit), a fixed
-        // frame, or a ZStack's bounds). The image lives in an overlay,
-        // which never affects layout, so a non-16:9 thumbnail fills
-        // and is clipped instead of overflowing its frame (a
-        // scaledToFill image inside a ZStack sizes the stack to the
-        // filled size and spills past the intended bounds).
-        // Designed placeholder, never flat black: surface gradient
-        // with a pulsing play glyph while loading (phone review:
-        // black cards read as broken, not loading), steady glyph
-        // after a failed load.
         LinearGradient(colors: [N.surface2, N.fill],
                        startPoint: .topLeading, endPoint: .bottomTrailing)
             .overlay {
-                if let image {
-                    Image(uiImage: image)
+                if let shownImage {
+                    Image(uiImage: shownImage)
                         .resizable()
                         .scaledToFill()
                         .transition(.opacity)
@@ -123,15 +116,32 @@ struct VideoThumb: View {
                     pulsing = true
                 }
             }
-        .task(id: video.thumb) {
-            let referer = video.referer.isEmpty ? video.url : video.referer
-            if let loaded = await ImageCache.shared.image(url: video.thumb,
-                                                          referer: referer) {
-                withAnimation(.easeInOut(duration: 0.18)) { image = loaded }
-            } else {
-                failed = true
+            .task(id: "\(video.thumb)|\(targetMaxPixel)|\(tabActive)") {
+                guard tabActive else { return }
+                image = nil
+                preview = nil
+                failed = false
+                let referer = video.referer.isEmpty ? video.url : video.referer
+                let loaded = await ImageCache.shared.image(
+                    url: video.thumb, referer: referer,
+                    targetMaxPixel: targetMaxPixel,
+                    onPreview: { incoming in
+                        Task { @MainActor in
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                preview = incoming
+                            }
+                        }
+                    })
+                guard !Task.isCancelled else { return }
+                if let loaded {
+                    withAnimation(.easeOut(duration: 0.20)) {
+                        image = loaded
+                        preview = nil
+                    }
+                } else {
+                    failed = true
+                }
             }
-        }
     }
 }
 
@@ -139,18 +149,12 @@ struct VideoThumb: View {
 struct Tap<Content: View>: View {
     var pressedOpacity: Double = 0.55
     var onTap: (() -> Void)?
-    var onLongPress: (() -> Void)?
     @ViewBuilder var content: Content
 
     var body: some View {
         Button { onTap?() } label: { content }
             .buttonStyle(TapStyle(pressedOpacity: pressedOpacity))
-            .disabled(onTap == nil && onLongPress == nil)
-            .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.5).onEnded { _ in
-                    onLongPress?()
-                }
-            )
+            .disabled(onTap == nil)
     }
 }
 
@@ -268,6 +272,7 @@ func videoGridColumns(innerWidth: CGFloat) -> [GridItem] {
 struct VideoCard: View {
     var video: VideoItem
     var related: [VideoItem] = []
+    var targetMaxPixel: Int = 600
     @ObservedObject private var store = Store.shared
     @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .body) private var scaledCard: CGFloat = 13.5
@@ -276,7 +281,7 @@ struct VideoCard: View {
         NavigationLink(value: WatchRoute(video: video, related: related)) {
             VStack(alignment: .leading, spacing: 0) {
                 ZStack(alignment: .bottomTrailing) {
-                    VideoThumb(video: video)
+                    VideoThumb(video: video, targetMaxPixel: targetMaxPixel)
                         .aspectRatio(16 / 9, contentMode: .fit)
                     DurationBadge(text: video.durationText)
                         .padding(6)
@@ -316,30 +321,6 @@ struct VideoCard: View {
             }
         }
         .buttonStyle(TapStyle(pressedOpacity: 0.7))
-        // Native iOS long-press menu (no Material bottom sheet).
-        .contextMenu {
-            Button {
-                store.toggleFav(video)
-            } label: {
-                Label(store.isFav(video) ? "Remove Favorite" : "Favorite",
-                      systemImage: store.isFav(video)
-                          ? "heart.slash" : "heart")
-            }
-            Button {
-                UIPasteboard.general.string = video.url
-            } label: {
-                Label("Copy Link", systemImage: "link")
-            }
-            Button {
-                SaveToPhone.share(items: [video.url])
-            } label: {
-                Label("Share", systemImage: "square.and.arrow.up")
-            }
-        } preview: {
-            VideoThumb(video: video)
-                .aspectRatio(16 / 9, contentMode: .fit)
-                .frame(width: 320)
-        }
     }
 }
 
@@ -351,13 +332,35 @@ struct VideoGrid: View {
     var top: CGFloat = 0
     var bottom: CGFloat?
 
+    @Environment(\.noirTabActive) private var tabActive
+
     var body: some View {
         let shown = videos.filter { !$0.thumb.trimmingCharacters(in: .whitespaces).isEmpty }
-        LazyVGrid(columns: videoGridColumns(
-                    innerWidth: UIScreen.main.bounds.width - Layout.margin * 2),
-                  spacing: 18) {
-            ForEach(shown, id: \.key) { video in
-                VideoCard(video: video, related: related ?? shown)
+        let columns = videoGridColumns(
+            innerWidth: UIScreen.main.bounds.width - Layout.margin * 2)
+        let cellWidth = (UIScreen.main.bounds.width - Layout.margin * 2
+                         - CGFloat(max(0, columns.count - 1)) * 12)
+            / CGFloat(max(1, columns.count))
+        let targetPixels = min(720, Int(cellWidth * UIScreen.main.scale))
+        let window = max(6, columns.count * 3)
+        LazyVGrid(columns: columns, spacing: 18) {
+            ForEach(shown.indices, id: \.self) { index in
+                let video = shown[index]
+                VideoCard(video: video, related: related ?? shown,
+                          targetMaxPixel: targetPixels)
+                    .task(id: "prefetch-\(video.key)-\(tabActive)") {
+                        guard tabActive, index % window == 0 else { return }
+                        // Visible cells load themselves. Warm the next full
+                        // viewport-sized window, not just two extra cards.
+                        let upcoming = Array(shown.dropFirst(index + window)
+                            .prefix(window))
+                        guard !upcoming.isEmpty else { return }
+                        await ImageCache.shared.prefetch(
+                            upcoming, targetMaxPixel: targetPixels)
+                        if !Task.isCancelled {
+                            await Streams.prefetch(Array(upcoming.prefix(2)))
+                        }
+                    }
             }
         }
         .padding(.horizontal, Layout.margin)
@@ -389,7 +392,7 @@ struct VideoRow: View {
     private var row: some View {
         HStack(alignment: .top, spacing: 12) {
             ZStack(alignment: .bottomTrailing) {
-                VideoThumb(video: video)
+                VideoThumb(video: video, targetMaxPixel: 384)
                     .aspectRatio(16 / 9, contentMode: .fit)
                 DurationBadge(text: video.durationText)
                     .padding(5)

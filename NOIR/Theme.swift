@@ -32,11 +32,11 @@ enum N {
 
     /// Feed background (Home, Search). Layered near-black so cards,
     /// fills and glass read as separate planes above it.
-    static var bg: Color { dark ? Color(hex: 0x0B0B0D) : .white }
+    static var bg: Color { dark ? Color(hex: 0x0A0A0B) : .white }
 
     /// Grouped background (Settings, Library): one step below the
     /// grouped-row surface, so groups lift off the page.
-    static var groupBg: Color { dark ? Color(hex: 0x0B0B0D) : Color(hex: 0xF2F2F7) }
+    static var groupBg: Color { dark ? Color(hex: 0x0A0A0B) : Color(hex: 0xF2F2F7) }
     static var surface: Color { dark ? Color(hex: 0x1A1A1E) : .white } // grouped rows
     static var surface2: Color { // image placeholders
         dark ? Color(hex: 0x2C2C2E) : Color(hex: 0xE5E5EA)
@@ -54,7 +54,7 @@ enum N {
         dark ? Color(hex: 0x141418, alpha: 0.35) : Color(hex: 0xF7F7F9, alpha: 0.60)
     }
 
-    static let rCard: CGFloat = 14  // artwork corner
+    static let rCard: CGFloat = 16  // continuous artwork corner
     static let rField: CGFloat = 12
     static let dockBar: CGFloat = 58 // floating glass dock height
 
@@ -145,6 +145,9 @@ enum Motion {
     static var quickAnim: Animation { curve(quick) }
     static var normalAnim: Animation { curve(normal) }
     static var fadeAnim: Animation { curve(fade) }
+    static var selectionSpring: Animation {
+        .spring(response: 0.34, dampingFraction: 0.82, blendDuration: 0.08)
+    }
 }
 
 /// Layout helpers (theme.dart `Ctx` extension). SwiftUI has no
@@ -153,7 +156,7 @@ enum Layout {
     static var shortestSide: CGFloat {
         min(UIScreen.main.bounds.width, UIScreen.main.bounds.height)
     }
-    static var margin: CGFloat { shortestSide < 600 ? 16 : 24 }
+    static var margin: CGFloat { shortestSide < 600 ? 16 : 20 }
 
     static var safeTop: CGFloat { keyWindow?.safeAreaInsets.top ?? 0 }
     static var safeBottom: CGFloat { keyWindow?.safeAreaInsets.bottom ?? 0 }
@@ -171,6 +174,18 @@ enum Layout {
             .compactMap { $0 as? UIWindowScene }
             .flatMap { $0.windows }
             .first { $0.isKeyWindow }
+    }
+}
+
+
+private struct NoirTabActiveKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var noirTabActive: Bool {
+        get { self[NoirTabActiveKey.self] }
+        set { self[NoirTabActiveKey.self] = newValue }
     }
 }
 

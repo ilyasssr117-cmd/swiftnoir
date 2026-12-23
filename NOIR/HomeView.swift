@@ -19,6 +19,7 @@ struct HomeView: View {
 
     @ObservedObject private var store = Store.shared
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.noirTabActive) private var tabActive
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -70,7 +71,16 @@ struct HomeView: View {
         .ignoresSafeArea(edges: .top)
         .toolbar(.hidden, for: .navigationBar)
         .task {
-            if videos.isEmpty && loading { load(category) }
+            guard tabActive else { return }
+            if !donePages.contains(page) { load(category, page: page) }
+        }
+        .onChange(of: tabActive) { active in
+            if active {
+                if !donePages.contains(page) { load(category, page: page) }
+            } else {
+                loadTask?.cancel()
+                loadTask = nil
+            }
         }
     }
 
@@ -114,11 +124,20 @@ struct HomeView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: 14) {
                         ForEach(Array(history.prefix(10)), id: \.key) { video in
-                            VideoCard(video: video, related: history)
+                            VideoCard(video: video, related: history,
+                                      targetMaxPixel: Int(w * UIScreen.main.scale))
                                 .frame(width: w)
                         }
                     }
                     .padding(.horizontal, Layout.margin)
+                }
+                .task {
+                    guard tabActive else { return }
+                    let upcoming = Array(history.prefix(8))
+                    await ImageCache.shared.prefetch(
+                        upcoming,
+                        targetMaxPixel: Int(w * UIScreen.main.scale)
+                    )
                 }
             }
         }

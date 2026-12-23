@@ -155,7 +155,7 @@ private struct DockItem: View {
                 .font(.system(size: 21))
                 .foregroundColor(active ? N.red : N.faint)
                 .scaleEffect(active ? 1.08 : 1)
-                .animation(Motion.quickAnim, value: active)
+                .animation(Motion.selectionSpring, value: active)
             if !compact {
                 Spacer().frame(height: 3)
                 // Label text scales with Dynamic Type like Dart's Text
@@ -168,7 +168,7 @@ private struct DockItem: View {
                     .tracking(0.1)
                     .foregroundColor(active ? N.text : N.faint)
                     .lineLimit(1)
-                    .animation(Motion.quickAnim, value: active)
+                    .animation(Motion.selectionSpring, value: active)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

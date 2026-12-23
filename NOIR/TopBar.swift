@@ -81,7 +81,7 @@ struct NavBar: View {
             Spacer()
             HStack {
                 Text(title)
-                    .font(.system(size: 22 - 3 * t, weight: .bold))
+                    .font(N.scaled(22 - 3 * t, weight: .bold))
                     .tracking(-0.4)
                     .foregroundColor(N.text)
                 Spacer()

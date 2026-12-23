@@ -16,6 +16,7 @@ struct LibraryView: View {
     @ObservedObject private var store = Store.shared
     @ObservedObject private var downloads = Downloads.shared
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.noirTabActive) private var tabActive
 
     var body: some View {
         let active = downloads.tasks.filter {
@@ -28,7 +29,7 @@ struct LibraryView: View {
 
         ZStack(alignment: .top) {
             ScrollView {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     NoirSegmented(value: tab, options: [
                         (0, "Favorites"), (1, "History"), (2, "Downloads"),
                     ]) { tab = $0 }
@@ -48,8 +49,15 @@ struct LibraryView: View {
                         }
                         Spacer().frame(height: Layout.dockInset)
                     } else {
-                        ForEach(list, id: \.key) { video in
+                        ForEach(list.indices, id: \.self) { index in
+                            let video = list[index]
                             libraryRow(video)
+                                .task(id: "library-prefetch-\(video.key)-\(tabActive)") {
+                                    guard tabActive, index % 8 == 0 else { return }
+                                    await ImageCache.shared.prefetch(
+                                        Array(list.dropFirst(index).prefix(8)),
+                                        targetMaxPixel: 336)
+                                }
                         }
                         Spacer().frame(height: Layout.dockInset)
                     }
@@ -118,7 +126,7 @@ struct LibraryView: View {
 
     private func thumbWithBadge(_ video: VideoItem) -> some View {
         ZStack(alignment: .bottomTrailing) {
-            VideoThumb(video: video)
+            VideoThumb(video: video, targetMaxPixel: 336)
                 .aspectRatio(16 / 9, contentMode: .fit)
             DurationBadge(text: video.durationText)
                 .padding(5)
@@ -142,7 +150,7 @@ struct LibraryView: View {
         switch tab {
         case 0:
             Empty(icon: "heart", title: "No Favorites",
-                  hint: "Long-press a video, or use Favorite on its page.")
+                  hint: "Use Favorite on a video page to save it here.")
         case 1:
             Empty(icon: "clock", title: "Nothing Watched Yet",
                   hint: "Videos you open will show up here.")
@@ -201,7 +209,7 @@ private struct ActiveDownloadRow: View {
                     : { Downloads.shared.resume(task) }) {
                 HStack(spacing: 12) {
                     ZStack {
-                        VideoThumb(video: task.video)
+                        VideoThumb(video: task.video, targetMaxPixel: 180)
                         Color.black.opacity(0.35)
                         Image(systemName: icon)
                             .font(.system(size: 18))
@@ -330,7 +338,7 @@ private struct CompletedRow: View {
             NavigationLink(value: WatchRoute(video: video)) {
                 HStack(alignment: .top, spacing: 12) {
                     ZStack(alignment: .bottomTrailing) {
-                        VideoThumb(video: video)
+                        VideoThumb(video: video, targetMaxPixel: 336)
                             .aspectRatio(16 / 9, contentMode: .fit)
                         DurationBadge(text: video.durationText)
                             .padding(5)

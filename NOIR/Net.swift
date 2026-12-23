@@ -4,7 +4,7 @@ import FoundationNetworking
 #endif
 
 // Port of net.dart. No cooldowns exist in Dart: the controls are the
-// 10-wide page gate, per-request timeouts, the scoped cookie jar and
+// 24-wide page gate, per-request timeouts, the scoped cookie jar and
 // the probe cache/flight dedupe. All preserved here.
 
 let kUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -235,58 +235,103 @@ func netHeaders(_ referer: String, forUrl: String? = nil,
     return h
 }
 
-// MARK: - Gate (limits simultaneous page loads to 10)
+// MARK: - Cancellation-aware request gates
 
+/// A small FIFO semaphore. Queued requests are removed when their task is
+/// cancelled, so a new query does not sit behind stale requests.
 final class AsyncGate: @unchecked Sendable {
+    private enum State { case notStarted, queued }
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
     private let max: Int
     private var active = 0
-    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var waiting: [Waiter] = []
+    private var states: [UUID: State] = [:]
     private let lock = NSLock()
+
     init(_ max: Int) { self.max = max }
 
-    func acquire() async {
-        lock.lock()
-        if active < max {
-            active += 1
-            lock.unlock()
-            return
-        }
-        lock.unlock()
-        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-            lock.lock()
-            // Re-check under lock: a release may have raced us.
-            if active < max && waiting.isEmpty {
-                active += 1
-                lock.unlock()
-                c.resume()
-            } else {
-                waiting.append(c)
-                lock.unlock()
+    private func register(_ id: UUID) {
+        lock.lock(); states[id] = .notStarted; lock.unlock()
+    }
+
+    func acquire(timeout: TimeInterval? = nil) async -> Bool {
+        let id = UUID()
+        register(id)
+        let timeoutTask: Task<Void, Never>? = timeout.map { duration in
+            Task { [weak self] in
+                let nanos = UInt64(Swift.max(0, duration) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanos)
+                guard !Task.isCancelled else { return }
+                self?.cancel(id)
             }
         }
+        let acquired = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                enqueue(id, continuation: continuation)
+            }
+        } onCancel: {
+            cancel(id)
+        }
+        timeoutTask?.cancel()
+        return acquired
+    }
+
+    private func enqueue(_ id: UUID,
+                         continuation: CheckedContinuation<Bool, Never>) {
+        lock.lock()
+        if states[id] == nil {
+            // Cancellation ran before the continuation was installed.
+            lock.unlock()
+            continuation.resume(returning: false)
+        } else if active < max {
+            active += 1
+            states.removeValue(forKey: id)
+            lock.unlock()
+            continuation.resume(returning: true)
+        } else {
+            states[id] = .queued
+            waiting.append(Waiter(id: id, continuation: continuation))
+            lock.unlock()
+        }
+    }
+
+    private func cancel(_ id: UUID) {
+        lock.lock()
+        guard let state = states[id] else { lock.unlock(); return }
+        states.removeValue(forKey: id)
+        var continuation: CheckedContinuation<Bool, Never>?
+        if case .queued = state,
+           let index = waiting.firstIndex(where: { $0.id == id }) {
+            continuation = waiting.remove(at: index).continuation
+        }
+        lock.unlock()
+        continuation?.resume(returning: false)
     }
 
     func release() {
         lock.lock()
-        if waiting.isEmpty {
-            active -= 1
+        while !waiting.isEmpty {
+            let waiter = waiting.removeFirst()
+            guard states.removeValue(forKey: waiter.id) != nil else { continue }
             lock.unlock()
-        } else {
-            let c = waiting.removeFirst() // slot handed over
-            lock.unlock()
-            c.resume()
+            waiter.continuation.resume(returning: true)
+            return // slot handed directly to the next live waiter
         }
+        active = Swift.max(0, active - 1)
+        lock.unlock()
     }
 }
 
-private let pageGate = AsyncGate(10)
+let kMaxConcurrentPageRequests = 24
+let kMaxConcurrentImageRequests = 6
+private let pageGate = AsyncGate(kMaxConcurrentPageRequests)
 
-/// Thumbnails get their OWN gate: in Dart, CachedNetworkImage
-/// fetches outside the page gate entirely, so a grid of posters
-/// never starves (or is starved by) the 46-source search. 12 wide
-/// bounds socket/CPU pressure without touching search slots. The
-/// two gates are never held together, so no lock ordering exists.
-private let imageGate = AsyncGate(12)
+/// Thumbnail traffic has its own smaller budget and cannot starve search.
+private let imageGate = AsyncGate(kMaxConcurrentImageRequests)
 
 /// Largest page body we read.
 let kMaxBody = 1500 * 1024
@@ -313,17 +358,45 @@ private final class FetchDelegate: NSObject, URLSessionDataDelegate,
     private var oversize = false
     private var finished = false
     private var continuation: CheckedContinuation<RawResponse?, Never>?
+    private var dataTask: URLSessionDataTask?
+    private var nextProgressBytes = 48 * 1024
+    private let onProgress: (@Sendable (Data) -> Void)?
     private let lock = NSLock()
 
-    init(cap: Int) { self.cap = cap }
+    init(cap: Int, onProgress: (@Sendable (Data) -> Void)? = nil) {
+        self.cap = cap
+        self.onProgress = onProgress
+    }
 
     func run(session: URLSession, request: URLRequest) async -> RawResponse? {
-        await withCheckedContinuation { c in
-            lock.lock()
-            continuation = c
-            lock.unlock()
-            session.dataTask(with: request).resume()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { c in
+                let task = session.dataTask(with: request)
+                lock.lock()
+                let alreadyFinished = finished
+                if !alreadyFinished {
+                    continuation = c
+                    dataTask = task
+                }
+                lock.unlock()
+                if alreadyFinished {
+                    task.cancel()
+                    c.resume(returning: nil)
+                } else {
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            self.cancelCurrentRequest()
         }
+    }
+
+    private func cancelCurrentRequest() {
+        lock.lock()
+        let task = dataTask
+        lock.unlock()
+        task?.cancel()
+        finish(nil)
     }
 
     private func finish(_ value: RawResponse?) {
@@ -351,22 +424,29 @@ private final class FetchDelegate: NSObject, URLSessionDataDelegate,
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive chunk: Data) {
+        var preview: Data?
+        var cappedResponse: RawResponse?
         lock.lock()
         if data.count < cap {
             data.append(chunk.prefix(cap - data.count))
         }
+        if self.onProgress != nil && data.count >= nextProgressBytes {
+            preview = data
+            nextProgressBytes = data.count + 48 * 1024
+        }
         if data.count >= cap {
-            // Dart: get() breaks and uses the capped prefix; getBytes()
-            // fails oversize. Caller decides via `oversize` + exact cap:
-            // mark oversize only when more bytes actually arrived.
+            // get() accepts a capped prefix; getBytes() rejects oversize.
             if chunk.count > 0 && data.count == cap { oversize = true }
-            lock.unlock()
-            dataTask.cancel()
-            finish(RawResponse(status: status, headers: headers, data: data,
-                               finalUrl: finalUrl, oversize: oversize))
-            return
+            cappedResponse = RawResponse(status: status, headers: headers,
+                                          data: data, finalUrl: finalUrl,
+                                          oversize: oversize)
         }
         lock.unlock()
+        if let preview { onProgress?(preview) }
+        if let cappedResponse {
+            dataTask.cancel()
+            finish(cappedResponse)
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -389,8 +469,9 @@ private func makeSession(delegate: FetchDelegate) -> URLSession {
     return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
 }
 
-private func rawFetch(_ request: URLRequest, cap: Int) async -> RawResponse? {
-    let delegate = FetchDelegate(cap: cap)
+private func rawFetch(_ request: URLRequest, cap: Int,
+                      onProgress: (@Sendable (Data) -> Void)? = nil) async -> RawResponse? {
+    let delegate = FetchDelegate(cap: cap, onProgress: onProgress)
     let session = makeSession(delegate: delegate)
     let r = await delegate.run(session: session, request: request)
     session.finishTasksAndInvalidate()
@@ -414,13 +495,15 @@ enum Net {
                     desktopUa: Bool = false,
                     extraHeaders: [String: String] = [:])
         async -> (status: Int, body: String, finalUrl: String)? {
-        await pageGate.acquire()
+        let startedAt = Date()
+        guard await pageGate.acquire(timeout: timeout) else { return nil }
         defer { pageGate.release() }
-        if cancelled?() == true { return nil }
-        guard let u = URL(string: url) else { return nil }
+        if Task.isCancelled || cancelled?() == true { return nil }
+        let remaining = timeout - Date().timeIntervalSince(startedAt)
+        guard remaining > 0.05, let u = URL(string: url) else { return nil }
         NetStats.incPageGets()
         var req = URLRequest(url: u)
-        req.timeoutInterval = timeout
+        req.timeoutInterval = remaining
         var h = netHeaders(referer.isEmpty ? url : referer, forUrl: url,
                            desktopUa: desktopUa)
         for (k, v) in extraHeaders { h[k] = v }
@@ -442,16 +525,18 @@ enum Net {
                          extraHeaders: [String: String] = [:],
                          timeout: TimeInterval = 10)
         async -> (status: Int, body: String, finalUrl: String)? {
-        await pageGate.acquire()
+        let startedAt = Date()
+        guard await pageGate.acquire(timeout: timeout) else { return nil }
         defer { pageGate.release() }
-        guard let u = URL(string: url),
+        let remaining = timeout - Date().timeIntervalSince(startedAt)
+        guard !Task.isCancelled, remaining > 0.05, let u = URL(string: url),
               let payload = try? JSONSerialization.data(withJSONObject: body)
         else { return nil }
         NetStats.incPageGets()
         var req = URLRequest(url: u)
         req.httpMethod = "POST"
         req.httpBody = payload
-        req.timeoutInterval = timeout
+        req.timeoutInterval = remaining
         var h = netHeaders(referer.isEmpty ? url : referer, forUrl: url)
         h["Content-Type"] = "application/json"
         for (k, v) in extraHeaders { h[k] = v }
@@ -482,30 +567,36 @@ enum Net {
     /// Headers/cookies/referer identical to getBytes — Dart's
     /// CachedNetworkImage sends headers(referer, forUrl: thumb),
     /// which is exactly netHeaders below.
-    static func getImageBytes(_ url: String, referer: String = "",
-                              timeout: TimeInterval = 15,
-                              maxBytes: Int = 8 * 1024 * 1024) async -> Data? {
+    static func getImageBytes(
+        _ url: String, referer: String = "", timeout: TimeInterval = 5,
+        maxBytes: Int = 8 * 1024 * 1024,
+        onProgress: (@Sendable (Data) -> Void)? = nil
+    ) async -> Data? {
         await getBytes(url, referer: referer, timeout: timeout,
-                       maxBytes: maxBytes, gate: imageGate)
+                       maxBytes: maxBytes, gate: imageGate,
+                       onProgress: onProgress)
     }
 
     private static func getBytes(_ url: String, referer: String,
                                  timeout: TimeInterval,
                                  extraHeaders: [String: String] = [:],
                                  maxBytes: Int,
-                                 gate: AsyncGate) async -> Data? {
-        await gate.acquire()
+                                 gate: AsyncGate,
+                                 onProgress: (@Sendable (Data) -> Void)? = nil) async -> Data? {
+        let startedAt = Date()
+        guard await gate.acquire(timeout: timeout) else { return nil }
         defer { gate.release() }
-        guard let u = URL(string: url) else { return nil }
+        let remaining = timeout - Date().timeIntervalSince(startedAt)
+        guard !Task.isCancelled, remaining > 0.05, let u = URL(string: url) else { return nil }
         NetStats.incPageGets()
         var req = URLRequest(url: u)
-        req.timeoutInterval = timeout
+        req.timeoutInterval = remaining
         var h = netHeaders(referer.isEmpty ? url : referer, forUrl: url)
         for (k, v) in extraHeaders { h[k] = v }
         for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
         // cap+1 so an exactly-maxBytes body is not flagged oversize
         // (Dart fails only when length > maxBytes).
-        guard let r = await rawFetch(req, cap: maxBytes + 1) else {
+        guard let r = await rawFetch(req, cap: maxBytes + 1, onProgress: onProgress) else {
             Diag.note("net.get", URLError(.unknown))
             return nil
         }

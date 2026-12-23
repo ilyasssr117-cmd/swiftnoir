@@ -14,6 +14,7 @@ struct SettingsView: View {
 
     @ObservedObject private var store = Store.shared
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.noirTabActive) private var tabActive
 
     private enum PickerKind { case appearance, autoplay, quality, speed }
     private enum ConfirmKind { case searches, history, favorites }
@@ -103,7 +104,7 @@ struct SettingsView: View {
                             destructive: true,
                             onTap: clearCache) {
                             Text(cacheSize.map(formatCacheSize) ?? "")
-                                .font(.system(size: 15))
+                                .font(N.scaled(15))
                                 .foregroundColor(N.sub)
                         }
                         divider
@@ -151,7 +152,15 @@ struct SettingsView: View {
         .background(N.groupBg.ignoresSafeArea())
         .ignoresSafeArea(edges: .top)
         .toolbar(.hidden, for: .navigationBar)
-        .task { cacheSize = await cacheSizeBytes() }
+        .task {
+            guard tabActive else { return }
+            cacheSize = await cacheSizeBytes()
+        }
+        .onChange(of: tabActive) { active in
+            if active && cacheSize == nil {
+                Task { cacheSize = await cacheSizeBytes() }
+            }
+        }
         .confirmationDialog(confirmTitle, isPresented: Binding(
             get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
             titleVisibility: .visible) {
@@ -213,7 +222,7 @@ struct SettingsView: View {
                                       @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(title.uppercased())
-                .font(.system(size: 12, weight: .semibold))
+                .font(N.scaled(12, weight: .semibold))
                 .tracking(0.8)
                 .foregroundColor(N.sub)
                 .padding(.leading, 6)
@@ -278,7 +287,7 @@ struct SettingsView: View {
                 Spacer(minLength: 0)
                 if let value {
                     Text(value)
-                        .font(.system(size: 15))
+                        .font(N.scaled(15))
                         .foregroundColor(N.sub)
                     Spacer().frame(width: 6)
                 }

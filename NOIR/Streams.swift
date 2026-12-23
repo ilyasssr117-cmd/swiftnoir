@@ -212,6 +212,7 @@ enum Streams {
     private static var gens: [String: Int] = [:]
     private static var flight: [String: Task<Resolved, Never>] = [:]
     private static var rootWarmup: [String: Date] = [:]
+    private static let prefetchGate = AsyncGate(2)
 
     /// Forget a resolved page. Also bumps the page generation: an
     /// in-flight resolve from before invalidation is neither joined
@@ -395,6 +396,23 @@ enum Streams {
 
     static func resolve(pageUrl: String, expectedSeconds: Int = 0) async -> Resolved {
         await resolve(pageUrl, expectedSeconds: expectedSeconds)
+    }
+
+    /// Warm the existing single-flight resolver for the first likely taps.
+    /// The same cache is consumed by WatchView on tap, so a completed warmup
+    /// avoids a second extraction/probe pass.
+    static func prefetch(_ videos: [VideoItem]) async {
+        await withTaskGroup(of: Void.self) { group in
+            for video in videos.prefix(2) {
+                group.addTask {
+                    guard await prefetchGate.acquire() else { return }
+                    defer { prefetchGate.release() }
+                    guard !Task.isCancelled else { return }
+                    _ = await resolve(video.url, expectedSeconds: video.seconds)
+                }
+            }
+            await group.waitForAll()
+        }
     }
 
     /// Resolve + validate. [expectedSeconds] rejects ad-sized files.

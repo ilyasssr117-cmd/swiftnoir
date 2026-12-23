@@ -1122,7 +1122,7 @@ enum ApsMirrorFilter {
             for (i, v) in items.enumerated() {
                 group.addTask {
                     if !isAps(v) { return (i, true) }
-                    await gate.acquire()
+                    guard await gate.acquire() else { return (i, false) }
                     let ok = await verify(v)
                     gate.release()
                     return (i, ok)
@@ -1146,9 +1146,19 @@ final class SearchEngine: @unchecked Sendable {
     static let shared = SearchEngine()
     static let ttl: TimeInterval = 15 * 60
     static let appPageSize = 30
+    static let firstPaintDeadline: TimeInterval = 2.5
+    static let pageOneExpansionRounds = 1
+    static let maxRawPoolItems = 2_400
+    static let maxSourcePageItems = 80
     private static let maxPoolItems = 2_000
     private static let maxNativePages = 20
+    private static let maxPageOneRounds = 1 + pageOneExpansionRounds
     private static let memEntries = 10
+    private static let poolEntries = 3
+    // 46 first-page source entries fit; 80 items each bounds the auxiliary
+    // dedupe history to at most 3,840 compact VideoItems.
+    private static let maxCumulativeEntries = 48
+    private static let maxCumulativeItems = 80
 
     let sources: [SourceDef] = buildSources()
 
@@ -1158,12 +1168,20 @@ final class SearchEngine: @unchecked Sendable {
     }
 
     private struct PoolEntry {
+        // A hard ceiling prevents slow/broad queries from retaining every
+        // card returned by every source-native page.
         var rawItems: [VideoItem] = []
         var sourcePages: [String: Int] = [:]
         var hasMoreHosts: Set<String> = []
         var committedPrefix: [VideoItem] = []
         var didCommitFirstPage = false
         var loadedPageOne = false
+    }
+
+    private enum RoundEvent {
+        case result(index: Int, source: SourceDef, page: Int, items: [VideoItem])
+        case deadline
+        case cancelled
     }
 
     private let lock = NSLock()
@@ -1189,8 +1207,8 @@ final class SearchEngine: @unchecked Sendable {
     private func rememberSourcePage(_ key: String, _ cumulative: [VideoItem]) {
         lock.lock()
         if sourcePageCumulative[key] == nil { cumulativeOrder.append(key) }
-        sourcePageCumulative[key] = cumulative
-        while cumulativeOrder.count > 450 {
+        sourcePageCumulative[key] = Array(cumulative.prefix(Self.maxCumulativeItems))
+        while cumulativeOrder.count > Self.maxCumulativeEntries {
             sourcePageCumulative.removeValue(forKey: cumulativeOrder.removeFirst())
         }
         lock.unlock()
@@ -1231,7 +1249,7 @@ final class SearchEngine: @unchecked Sendable {
         lock.lock()
         if pools[key] == nil { poolOrder.append(key) }
         pools[key] = value
-        while poolOrder.count > Self.memEntries {
+        while poolOrder.count > Self.poolEntries {
             pools.removeValue(forKey: poolOrder.removeFirst())
         }
         lock.unlock()
@@ -1239,10 +1257,15 @@ final class SearchEngine: @unchecked Sendable {
 
     private func fetch(_ s: SourceDef, query: String, channel: String,
                        gen: Int, page: Int) async -> [VideoItem] {
+        // One total budget per source/page, including gate queue time and
+        // alternate URL attempts; no slow host can hold a search round open.
+        let sourceDeadline = Date().addingTimeInterval(3)
         for url in s.pageUrlsFor(query, page) {
             if isStale(channel, gen) { return [] }
+            let remaining = sourceDeadline.timeIntervalSinceNow
+            guard remaining > 0.05 else { break }
             let r = await Net.get(
-                url, referer: url, timeout: s.primary ? 8 : 5,
+                url, referer: url, timeout: remaining,
                 cancelled: { [weak self] in self?.isStale(channel, gen) ?? true },
                 desktopUa: s.desktopUa)
             guard let r, !isStale(channel, gen) else { continue }
@@ -1259,7 +1282,9 @@ final class SearchEngine: @unchecked Sendable {
                 SearchParser.parse(body: r.body, pageUrl: finalURL,
                                    query: query, fallbackRule: s.fallbackRule)
             }.value
-            var items = items0
+            // Keep a single unusually broad source page from creating a
+            // large temporary fan-in array before the query-wide pool cap.
+            var items = Array(items0.prefix(Self.maxSourcePageItems))
             if !items.isEmpty {
                 if s.host.contains("allpornstream") {
                     items = await ApsMirrorFilter.filter(items)
@@ -1276,8 +1301,9 @@ final class SearchEngine: @unchecked Sendable {
                                   NSError(domain: "search", code: 1))
                         return []
                     }
-                    rememberSourcePage(pageKey, previous + novel)
-                    return novel
+                    let boundedNovel = Array(novel.prefix(Self.maxSourcePageItems))
+                    rememberSourcePage(pageKey, previous + boundedNovel)
+                    return boundedNovel
                 }
                 rememberSourcePage(pageKey, items)
                 return items
@@ -1287,28 +1313,105 @@ final class SearchEngine: @unchecked Sendable {
         return []
     }
 
-    /// Fetch a native page from selected sources concurrently, but return
-    /// results in the original configured source order rather than network
-    /// completion order. The source-page index is not an app-page index.
-    private func fetchRound(query: String, channel: String, gen: Int,
-                            requests: [(index: Int, source: SourceDef, page: Int)])
-        async -> [(index: Int, source: SourceDef, page: Int, items: [VideoItem])] {
-        await withTaskGroup(of: (Int, SourceDef, Int, [VideoItem]).self) { group in
+    /// Fetch a native source page concurrently. When a first-paint deadline
+    /// is supplied, the parent receives an ordered partial snapshot at the
+    /// deadline and as later sources finish; requests continue in the
+    /// background until completion or cancellation.
+    private func fetchRound(
+        query: String, channel: String, gen: Int,
+        requests: [(index: Int, source: SourceDef, page: Int)],
+        firstPaintAfter: TimeInterval? = nil,
+        onPartial: (([(index: Int, source: SourceDef, page: Int, items: [VideoItem])]) -> Void)? = nil
+    ) async -> [(index: Int, source: SourceDef, page: Int, items: [VideoItem])] {
+        await withTaskGroup(of: RoundEvent.self) { group in
             for request in requests {
                 group.addTask { [self] in
                     let list = await fetch(request.source, query: query,
                                            channel: channel, gen: gen,
                                            page: request.page)
-                    return (request.index, request.source, request.page, list)
+                    return .result(index: request.index, source: request.source,
+                                   page: request.page, items: list)
                 }
             }
-            var results: [(Int, SourceDef, Int, [VideoItem])] = []
-            for await result in group {
-                if !isStale(channel, gen) { results.append(result) }
+            if let firstPaintAfter {
+                group.addTask {
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(firstPaintAfter * 1_000_000_000))
+                        return .deadline
+                    } catch {
+                        return .cancelled
+                    }
+                }
             }
-            return results.sorted { $0.0 < $1.0 }
-                .map { (index: $0.0, source: $0.1, page: $0.2, items: $0.3) }
+
+            var results: [(index: Int, source: SourceDef, page: Int, items: [VideoItem])] = []
+            var completed = 0
+            var deadlineReached = false
+            var lastEmission = Date.distantPast
+            for await event in group {
+                if isStale(channel, gen) {
+                    group.cancelAll()
+                    break
+                }
+                switch event {
+                case let .result(index, source, page, items):
+                    results.append((index, source, page, items))
+                    completed += 1
+                    if deadlineReached,
+                       Date().timeIntervalSince(lastEmission) >= 0.18,
+                       let onPartial {
+                        lastEmission = Date()
+                        onPartial(results.sorted { $0.index < $1.index })
+                    }
+                case .deadline:
+                    deadlineReached = true
+                    lastEmission = Date()
+                    onPartial?(results.sorted { $0.index < $1.index })
+                case .cancelled:
+                    break
+                }
+                if completed >= requests.count {
+                    // Avoid waiting for the unused deadline sleeper after
+                    // every source has already completed.
+                    group.cancelAll()
+                }
+            }
+            return results.sorted { $0.index < $1.index }
         }
+    }
+
+    private func appendBounded(_ items: [VideoItem], to pool: inout PoolEntry) {
+        let remaining = Self.maxRawPoolItems - pool.rawItems.count
+        guard remaining > 0, !items.isEmpty else { return }
+        pool.rawItems.append(contentsOf: items.prefix(remaining))
+    }
+
+    private func commitProgress(
+        _ pool: inout PoolEntry, query: String, page: Int,
+        additional: [VideoItem], onHasNext: ((Bool) -> Void)?,
+        yield: ([VideoItem]) -> Void
+    ) -> Bool {
+        var raw = pool.rawItems
+        let room = max(0, Self.maxRawPoolItems - raw.count)
+        if room > 0 { raw.append(contentsOf: additional.prefix(room)) }
+        var ranked = rankedPool(raw, query: query)
+        if pool.didCommitFirstPage {
+            ranked = SearchParser.preserveCommittedPrefix(
+                ranked, prefix: pool.committedPrefix)
+        }
+        let pageItems = SearchParser.pageSlice(
+            ranked, page: page, pageSize: Self.appPageSize)
+        guard !pageItems.isEmpty else { return false }
+
+        let committedCount = min(page * Self.appPageSize, ranked.count)
+        if committedCount > pool.committedPrefix.count {
+            pool.committedPrefix = Array(ranked.prefix(committedCount))
+        }
+        pool.didCommitFirstPage = true
+        rememberPool("search-pool-v4|\(query.lowercased())", pool)
+        onHasNext?(!pool.hasMoreHosts.isEmpty || ranked.count > page * Self.appPageSize)
+        yield(pageItems)
+        return true
     }
 
     private func rankedPool(_ raw: [VideoItem], query: String) -> [VideoItem] {
@@ -1411,20 +1514,29 @@ final class SearchEngine: @unchecked Sendable {
             let requests = sources.enumerated().map {
                 (index: $0.offset, source: $0.element, page: 1)
             }
-            let round = await fetchRound(query: q, channel: channel,
-                                         gen: gen, requests: requests)
-            if isStale(channel, gen) { return }
-            poolState.loadedPageOne = true
-            for result in round {
-                poolState.sourcePages[result.source.host] = 1
-                poolState.rawItems.append(contentsOf: result.items)
-            }
-            // Page 2 may contain the first relevant items even when page 1
-            // from that host was empty, so every configured native page
-            // template remains eligible for lazy pool expansion.
+            // Make app-page expansion availability known before the first
+            // paint; page 1 may be opened while the remaining round finishes.
             poolState.hasMoreHosts = Set(sources.compactMap {
                 $0.pageTemplate == nil ? nil : $0.host
             })
+            let didEmit = await fetchRound(
+                query: q, channel: channel, gen: gen, requests: requests,
+                firstPaintAfter: Self.firstPaintDeadline,
+                onPartial: { partial in
+                    guard !self.isStale(channel, gen) else { return }
+                    let incoming = partial.flatMap { $0.items }
+                    if self.commitProgress(&poolState, query: q, page: page,
+                                      additional: incoming,
+                                      onHasNext: onHasNext, yield: yield) {
+                        shownCached = true
+                    }
+                })
+            if isStale(channel, gen) { return }
+            poolState.loadedPageOne = true
+            for result in didEmit {
+                poolState.sourcePages[result.source.host] = 1
+                appendBounded(result.items, to: &poolState)
+            }
             rememberPool(poolKey, poolState)
         }
 
@@ -1432,17 +1544,18 @@ final class SearchEngine: @unchecked Sendable {
         let requiredCount = page * Self.appPageSize
         var nativeRounds = 1
 
-        // Expand the global pool only when it cannot fill the requested
-        // application-page slice. Every participating source contributes
-        // its next native page; this is not the app's page number.
         if poolState.didCommitFirstPage {
             ranked = SearchParser.preserveCommittedPrefix(
                 ranked, prefix: poolState.committedPrefix)
         }
 
+        // App page 1 gets one native expansion round at most. Later app
+        // pages can extend farther, but every round remains bounded by the
+        // source-page maximum and by the raw-pool memory ceiling.
+        let roundLimit = page == 1 ? Self.maxPageOneRounds : Self.maxNativePages
         while ranked.count < requiredCount,
               !poolState.hasMoreHosts.isEmpty,
-              nativeRounds < Self.maxNativePages,
+              nativeRounds < roundLimit,
               !isStale(channel, gen) {
             let requests: [(index: Int, source: SourceDef, page: Int)] =
                 sources.enumerated().compactMap { index, source in
@@ -1462,11 +1575,10 @@ final class SearchEngine: @unchecked Sendable {
                 if result.items.isEmpty {
                     poolState.hasMoreHosts.remove(result.source.host)
                 } else {
-                    poolState.rawItems.append(contentsOf: result.items)
+                    appendBounded(result.items, to: &poolState)
                 }
             }
-            // Failed/cancelled requests must not spin forever. Only hosts
-            // represented by completed results may be carried to next round.
+            // Failed/cancelled requests must not spin forever.
             for request in requests where !returnedHosts.contains(request.source.host) {
                 poolState.hasMoreHosts.remove(request.source.host)
             }

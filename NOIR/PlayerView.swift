@@ -77,7 +77,12 @@ final class PlayerModel: ObservableObject {
     @Published private(set) var rate: Double = 1
     @Published private(set) var aspectRatio: Double = 16.0 / 9.0
     @Published private(set) var currentIndex = 0
+    /// End-to-end tap-to-rendered-frame time (includes stream extraction).
+    @Published private(set) var timeToFirstFrame: TimeInterval?
 
+    private let startupBeganAt: Date
+    private var adaptiveUpgradeTask: Task<Void, Never>?
+    private var adaptiveUpgradeAttempted = false
     private var idx = 0
     private var busy = false
     private var started = false
@@ -112,17 +117,18 @@ final class PlayerModel: ObservableObject {
     private var endObserver: NSObjectProtocol?
 
     init(video: VideoItem, candidates: [StreamCandidate], embed: String?,
-         localFile: URL?) {
+         localFile: URL?, startupBeganAt: Date = Date()) {
         self.video = video
         self.candidates = candidates
         self.embed = embed
         self.localFile = localFile
+        self.startupBeganAt = startupBeganAt
     }
 
     /// Which candidate playback starts on for a quality preference.
     /// Candidates arrive best-group-first, quality descending within
-    /// the group. high = highest, low = lowest of the group, auto =
-    /// highest at or under 720p (fast start), else the group's lowest.
+    /// the group. Auto starts at the group's smallest viable variant;
+    /// a buffered playback may step up once after the first frame.
     static func startIndexFor(_ candidates: [StreamCandidate], quality: String) -> Int {
         if candidates.isEmpty { return 0 }
         let group = candidates[0].group
@@ -132,13 +138,7 @@ final class PlayerModel: ObservableObject {
             return 0
         case "low":
             return candidates.firstIndex(of: same[same.count - 1]) ?? 0
-        default: // auto
-            for c in same {
-                let n = Int(c.label.filter(\.isNumber))
-                if let n, n <= 720 {
-                    return candidates.firstIndex(of: c) ?? 0
-                }
-            }
+        default: // auto: lowest suitable variant for the first frame
             return candidates.firstIndex(of: same[same.count - 1]) ?? 0
         }
     }
@@ -188,9 +188,12 @@ final class PlayerModel: ObservableObject {
 
     private func resolve() {
         tried = []
+        timeToFirstFrame = nil
         embedTried = false
         pendingRecovery = false
         recoveryAttempts = 0
+        adaptiveUpgradeTask?.cancel()
+        adaptiveUpgradeAttempted = false
         resetWatchdogBaselines()
         // A downloaded copy plays from disk — that is what Download is for.
         if let localFile {
@@ -296,48 +299,23 @@ final class PlayerModel: ObservableObject {
                                options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         }
         let item = AVPlayerItem(asset: asset)
+        // Only ask AVPlayer to retain a short startup buffer. The item is
+        // still adaptive after first frame; large forward buffers delay paint.
+        item.preferredForwardBufferDuration = 1.5
         let newPlayer = AVPlayer(playerItem: item)
-        // Generous init window: slow CDNs serve bytes for >12s before
-        // AVPlayer reports ready; timing out mid-init produced endless
-        // spinner cycling. Fallback only on real failure.
-        let readyOk = await waitReady(item: item, timeout: isFile ? 8 : 30, gen: gen)
-        if tornDown || gen != generation {
-            newPlayer.pause()
-            busy = false
-            return
-        }
-        guard readyOk else {
-            newPlayer.pause()
-            newPlayer.replaceCurrentItem(with: nil)
-            busy = false
-            fallback(from: i, resumeAt: resumeAt, playAfter: playAfter)
-            return
-        }
-        let itemDuration = item.duration.seconds
-        if !durationOk(itemDuration.isFinite ? itemDuration : 0) {
-            // Wrong video / ad: never show it, try the next candidate.
-            newPlayer.pause()
-            newPlayer.replaceCurrentItem(with: nil)
-            busy = false
-            fallback(from: i, resumeAt: resumeAt, playAfter: playAfter)
-            return
-        }
+        newPlayer.automaticallyWaitsToMinimizeStalling = true
+        // Install the player and start requesting media immediately. Do not
+        // wait for AVPlayerItem.status before attaching the layer: status
+        // readiness can take several seconds and was the old startup gate.
         let old = player
         detachObservers()
         idx = i
         currentIndex = i
         player = newPlayer
-        duration = itemDuration.isFinite ? itemDuration : 0
+        duration = 0
         position = 0
         buffered = []
-        let size = item.presentationSize
-        if size.width > 0 && size.height > 0 {
-            aspectRatio = Double(size.width / size.height)
-        }
-        refreshAspect(item: item)
         attachObservers(player: newPlayer, item: item)
-        // Show + play as soon as ready; speed/seek run after playback
-        // starts and never block the surface.
         ready = true
         useEmbed = false
         failed = false
@@ -345,13 +323,56 @@ final class PlayerModel: ObservableObject {
         intendedPlaying = shouldPlay
         if shouldPlay {
             Self.activateAudioSession()
-            newPlayer.play()
+            newPlayer.playImmediately(atRate: Float(Store.shared.speed))
         }
         isPlaying = shouldPlay
         busy = false
-        let speed = Store.shared.speed
+        pendingRecovery = false
+        resetWatchdogBaselines(position: 0)
+        if let old, old !== newPlayer {
+            old.pause()
+            old.replaceCurrentItem(with: nil)
+        }
+
+        // Validate duration and restore progress off the presentation path.
+        // The poster/spinner remains over the layer until isReadyForDisplay.
         Task { @MainActor [weak self] in
-            guard let self, self.player === newPlayer else { return }
+            guard let self else { return }
+            let readyOk = await self.waitReady(
+                item: item, timeout: isFile ? 8 : 12, gen: gen)
+            guard !self.tornDown, gen == self.generation,
+                  self.player === newPlayer else { return }
+            guard readyOk else {
+                newPlayer.pause()
+                newPlayer.replaceCurrentItem(with: nil)
+                self.detachObservers()
+                self.player = nil
+                self.ready = false
+                self.isPlaying = false
+                self.busy = false
+                self.fallback(from: i, resumeAt: resumeAt, playAfter: playAfter)
+                return
+            }
+            let itemDuration = item.duration.seconds
+            guard self.durationOk(itemDuration.isFinite ? itemDuration : 0) else {
+                // Wrong video / ad: stop it and try the next same-video source.
+                newPlayer.pause()
+                newPlayer.replaceCurrentItem(with: nil)
+                self.detachObservers()
+                self.player = nil
+                self.ready = false
+                self.isPlaying = false
+                self.busy = false
+                self.fallback(from: i, resumeAt: resumeAt, playAfter: playAfter)
+                return
+            }
+            self.duration = itemDuration.isFinite ? itemDuration : 0
+            let size = item.presentationSize
+            if size.width > 0 && size.height > 0 {
+                self.aspectRatio = Double(size.width / size.height)
+            }
+            self.refreshAspect(item: item)
+            let speed = Store.shared.speed
             if self.intendedPlaying {
                 newPlayer.rate = Float(speed)
                 self.rate = speed
@@ -361,15 +382,45 @@ final class PlayerModel: ObservableObject {
             let seekWanted = resumeAt != nil
                 ? resume > 0 && resume < self.duration - 2
                 : resume > 5 && resume < self.duration - 10
-            if seekWanted {
-                await self.seek(to: resume)
-            }
+            if seekWanted { await self.seek(to: resume) }
         }
-        pendingRecovery = false
-        resetWatchdogBaselines(position: 0)
-        if let old, old !== newPlayer {
-            old.pause()
-            old.replaceCurrentItem(with: nil)
+    }
+
+    /// Called by AVPlayerLayer.isReadyForDisplay, not item.status. This
+    /// records the actual first rendered frame, including the resolver time.
+    func markFirstFrame() {
+        guard timeToFirstFrame == nil else { return }
+        timeToFirstFrame = max(0, Date().timeIntervalSince(startupBeganAt))
+        scheduleAdaptiveUpgrade()
+    }
+
+    private func scheduleAdaptiveUpgrade() {
+        guard Store.shared.quality == "auto", !retryLow,
+              !adaptiveUpgradeAttempted else { return }
+        adaptiveUpgradeTask?.cancel()
+        adaptiveUpgradeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for _ in 0..<3 {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled, !self.tornDown,
+                      self.player != nil, self.isPlaying, !self.isBuffering else {
+                    if Task.isCancelled || self.tornDown { return }
+                    continue
+                }
+                let ahead = self.buffered.map { max(0, $0.end - self.position) }.max() ?? 0
+                guard ahead >= 8 else { continue }
+                let group = self.candidates[self.idx].group
+                let next = (0..<self.idx).reversed().first {
+                    self.candidates[$0].group == group && !self.tried.contains($0)
+                }
+                guard let next else { return }
+                self.adaptiveUpgradeAttempted = true
+                let position = self.position
+                let playing = self.intendedPlaying
+                await self.play(next, resumeAt: position, playAfter: playing)
+                return
+            }
+            self.adaptiveUpgradeAttempted = true
         }
     }
 
@@ -734,6 +785,8 @@ final class PlayerModel: ObservableObject {
         tornDown = true
         started = false
         generation += 1
+        adaptiveUpgradeTask?.cancel()
+        adaptiveUpgradeTask = nil
         watchdog?.cancel()
         watchdog = nil
         disposePlayer()
@@ -741,29 +794,61 @@ final class PlayerModel: ObservableObject {
     }
 }
 
-/// AVPlayerLayer surface. Correct aspect always (resizeAspect);
-/// `cover` is the fullscreen Fit/Fill toggle (resizeAspectFill).
+/// AVPlayerLayer surface. The coordinator observes isReadyForDisplay so
+/// poster/spinner removal follows the first rendered frame, not item-ready.
 private struct PlayerLayerView: UIViewRepresentable {
     var player: AVPlayer?
     var cover: Bool
+    var onFirstFrame: () -> Void
 
     final class LayerView: UIView {
         override class var layerClass: AnyClass { AVPlayerLayer.self }
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     }
 
+    final class Coordinator {
+        var onFirstFrame: () -> Void
+        var didFire = false
+        var observation: NSKeyValueObservation?
+
+        init(onFirstFrame: @escaping () -> Void) {
+            self.onFirstFrame = onFirstFrame
+        }
+
+        func observe(_ layer: AVPlayerLayer) {
+            observation = layer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
+                guard layer.isReadyForDisplay else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.didFire else { return }
+                    self.didFire = true
+                    self.onFirstFrame()
+                }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(onFirstFrame: onFirstFrame) }
+
     func makeUIView(context: Context) -> LayerView {
         let view = LayerView()
         view.backgroundColor = .black
         view.playerLayer.backgroundColor = UIColor.black.cgColor
+        context.coordinator.observe(view.playerLayer)
         return view
     }
 
     func updateUIView(_ view: LayerView, context: Context) {
+        context.coordinator.onFirstFrame = onFirstFrame
         if view.playerLayer.player !== player {
+            context.coordinator.didFire = false
             view.playerLayer.player = player
         }
         view.playerLayer.videoGravity = cover ? .resizeAspectFill : .resizeAspect
+    }
+
+    static func dismantleUIView(_ view: LayerView, coordinator: Coordinator) {
+        coordinator.observation?.invalidate()
+        coordinator.observation = nil
     }
 }
 
@@ -958,6 +1043,18 @@ private struct PlayerSurfaceView: View {
             ZStack {
                 Color.black
                 surface
+                if model.ready && model.timeToFirstFrame == nil
+                    && !model.useEmbed && !model.failed {
+                    ZStack {
+                        VideoThumb(video: video, targetMaxPixel: 1024)
+                        Color.black.opacity(0.22)
+                        if model.isPlaying || model.isBuffering {
+                            ProgressView().progressViewStyle(.circular).tint(.white)
+                        }
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
                 if model.ready && !model.useEmbed && !model.failed {
                     PlayerGestureOverlay(
                         enableLongPress: fullscreen,
@@ -1026,12 +1123,13 @@ private struct PlayerSurfaceView: View {
             EmbedWebView(url: embed, referer: video.url)
         } else if model.ready {
             // Correct aspect always; cover = Fill, else Fit.
-            PlayerLayerView(player: model.player, cover: fullscreen && cover)
+            PlayerLayerView(player: model.player, cover: fullscreen && cover,
+                            onFirstFrame: { model.markFirstFrame() })
         } else if !model.failed {
             // Poster first: thumbnail under a dark veil + spinner
             // until the first frame is ready.
             ZStack {
-                VideoThumb(video: video)
+                VideoThumb(video: video, targetMaxPixel: 1024)
                 Color.black.opacity(0.45)
                 ProgressView()
                     .progressViewStyle(.circular)
@@ -1194,6 +1292,7 @@ struct PlayerView: View {
     var candidates: [StreamCandidate]
     var embed: String?
     var localFile: URL?
+    var startupBeganAt: Date = Date()
     var onClose: () -> Void
     /// Called once at end-of-playback when autoplayNext is on (the
     /// caller owns Up Next navigation, as watch.dart did).
@@ -1203,16 +1302,19 @@ struct PlayerView: View {
     @State private var showFullscreen = false
 
     init(video: VideoItem, candidates: [StreamCandidate], embed: String?,
-         localFile: URL?, onClose: @escaping () -> Void,
+         localFile: URL?, startupBeganAt: Date = Date(),
+         onClose: @escaping () -> Void,
          onEnded: (() -> Void)? = nil) {
         self.video = video
         self.candidates = candidates
         self.embed = embed
         self.localFile = localFile
+        self.startupBeganAt = startupBeganAt
         self.onClose = onClose
         self.onEnded = onEnded
         _model = StateObject(wrappedValue: PlayerModel(
-            video: video, candidates: candidates, embed: embed, localFile: localFile))
+            video: video, candidates: candidates, embed: embed, localFile: localFile,
+            startupBeganAt: startupBeganAt))
     }
 
     var body: some View {

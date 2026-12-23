@@ -40,9 +40,70 @@ func v(_ title: String, url: String = "https://example.com/video/x",
               seconds: seconds, channel: channel, tags: tags)
 }
 
+final class GateTestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = 0
+    private(set) var maximum = 0
+
+    func enter() {
+        lock.lock()
+        active += 1
+        maximum = max(maximum, active)
+        lock.unlock()
+    }
+
+    func leave() {
+        lock.lock()
+        active -= 1
+        lock.unlock()
+    }
+}
+
 @main
 struct LogicHarness {
-static func main() {
+static func main() async {
+
+// MARK: - Runtime performance contracts
+
+eq("search request concurrency is 24", kMaxConcurrentPageRequests, 24)
+eq("thumbnail request concurrency is isolated", kMaxConcurrentImageRequests, 6)
+eq("progressive first paint deadline", SearchEngine.firstPaintDeadline, 2.5)
+eq("app page size", SearchEngine.appPageSize, 30)
+eq("page one native expansions are capped", SearchEngine.pageOneExpansionRounds, 1)
+eq("raw search pool has a hard ceiling", SearchEngine.maxRawPoolItems, 2_400)
+eq("source page results are bounded before merge", SearchEngine.maxSourcePageItems, 80)
+
+let testGate = AsyncGate(3)
+let gateCounter = GateTestCounter()
+var gateWorkers = 0
+await withTaskGroup(of: Bool.self) { group in
+    for _ in 0..<12 {
+        group.addTask {
+            guard await testGate.acquire() else { return false }
+            gateCounter.enter()
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            gateCounter.leave()
+            testGate.release()
+            return true
+        }
+    }
+    for await acquired in group where acquired { gateWorkers += 1 }
+}
+eq("all queued gate workers complete", gateWorkers, 12)
+eq("gate respects max concurrent requests", gateCounter.maximum, 3)
+
+let cancellationGate = AsyncGate(1)
+let heldPermit = await cancellationGate.acquire()
+check("gate initial permit acquired", heldPermit)
+let cancelledWaiter = Task { await cancellationGate.acquire() }
+try? await Task.sleep(nanoseconds: 30_000_000)
+cancelledWaiter.cancel()
+let cancelledPermit = await cancelledWaiter.value
+check("cancelled queued request leaves gate", !cancelledPermit)
+let timedWaiter = Task { await cancellationGate.acquire(timeout: 0.03) }
+let timedPermit = await timedWaiter.value
+check("timed-out queued request leaves gate", !timedPermit)
+cancellationGate.release()
 
 // MARK: - Search relevance, exact-name ranking and global pool
 

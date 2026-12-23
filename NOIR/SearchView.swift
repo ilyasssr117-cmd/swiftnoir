@@ -25,6 +25,7 @@ struct SearchView: View {
 
     @ObservedObject private var store = Store.shared
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.noirTabActive) private var tabActive
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -65,6 +66,14 @@ struct SearchView: View {
         .background(N.bg.ignoresSafeArea())
         .ignoresSafeArea(edges: .top)
         .toolbar(.hidden, for: .navigationBar)
+        .onChange(of: tabActive) { active in
+            if !active {
+                loadTask?.cancel()
+                debounceTask?.cancel()
+            } else if searched && !query.isEmpty && !donePages.contains(page) {
+                search(query, page: page)
+            }
+        }
     }
 
     @ViewBuilder
@@ -100,7 +109,7 @@ struct SearchView: View {
                     .foregroundColor(N.faint)
                     .padding(.horizontal, 11)
                 TextField("Search", text: $text)
-                    .font(.system(size: 16))
+                    .font(N.scaled(16))
                     .foregroundColor(N.text)
                     .tint(N.red)
                     .submitLabel(.search)

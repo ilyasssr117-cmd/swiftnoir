@@ -35,7 +35,6 @@ struct Pressable<Content: View>: View {
     var haptic: Haptic = .none
     var semanticLabel: String?
     var onTap: (() -> Void)?
-    var onLongPress: (() -> Void)?
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -52,13 +51,6 @@ struct Pressable<Content: View>: View {
                 content
             }
         }
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.5).onEnded { _ in
-                guard let onLongPress else { return }
-                Haptics.play(.medium)
-                onLongPress()
-            }
-        )
         .accessibilityElement(children: semanticLabel == nil ? .contain : .ignore)
         .accessibilityLabel(semanticLabel ?? "")
     }
@@ -118,7 +110,7 @@ struct NoirButton: View {
                     Spacer().frame(width: 8)
                 }
                 Text(label)
-                    .font(.system(size: compact ? 14.5 : 16, weight: .semibold))
+                    .font(N.scaled(compact ? 14.5 : 16, weight: .semibold))
                     .foregroundColor(fg)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -151,7 +143,7 @@ struct NoirChip: View {
                   semanticLabel: selected ? "\(label), selected" : label,
                   onTap: onPressed) {
             Text(label)
-                .font(.system(size: 13.5, weight: selected ? .bold : .medium))
+                .font(N.scaled(13.5, weight: selected ? .bold : .medium))
                 .foregroundColor(selected ? .white : N.text)
                 .padding(.horizontal, 13)
                 .frame(maxHeight: .infinity)

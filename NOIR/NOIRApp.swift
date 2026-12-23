@@ -223,6 +223,7 @@ private struct ShellView: View {
                                 .background(SwipeBackEnabler())
                         }
                 }
+                .environment(\.noirTabActive, t == tab)
                 .opacity(t == tab ? 1 : 0)
                 .allowsHitTesting(t == tab)
                 .accessibilityHidden(t != tab)
@@ -261,7 +262,8 @@ private struct ShellView: View {
 
     private func select(_ t: NoirTab) {
         if t == tab { return }
-        tab = t
+        withAnimation(Motion.selectionSpring) { tab = t }
+        Haptics.play(.selection)
         minimized = false
     }
 }

@@ -17,6 +17,7 @@ struct WatchView: View {
     @State private var loading = true
     @State private var failed = false
     @State private var resolveTask: Task<Void, Never>?
+    @State private var startupBeganAt = Date()
 
     @ObservedObject private var store = Store.shared
     @ObservedObject private var downloads = Downloads.shared
@@ -43,7 +44,7 @@ struct WatchView: View {
                             .aspectRatio(16 / 9, contentMode: .fit)
                             .background(Color.black)
                         Text(video.title)
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(N.scaled(16, weight: .semibold))
                             .tracking(-0.3)
                             .foregroundColor(N.text)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -91,7 +92,7 @@ struct WatchView: View {
     private var surface: some View {
         if loading {
             ZStack {
-                VideoThumb(video: video)
+                VideoThumb(video: video, targetMaxPixel: 1024)
                 Color.black.opacity(0.45)
                 Loading()
             }
@@ -102,7 +103,8 @@ struct WatchView: View {
                 .background(N.bg)
         } else {
             PlayerView(video: video, candidates: candidates, embed: embed,
-                       localFile: localFile, onClose: { dismiss() },
+                       localFile: localFile, startupBeganAt: startupBeganAt,
+                       onClose: { dismiss() },
                        onEnded: {
                            // watch.dart `_tick`: autoplayNext advances
                            // to the first related video that isn't the
@@ -123,6 +125,7 @@ struct WatchView: View {
 
     private func resolve() {
         resolveTask?.cancel()
+        startupBeganAt = Date()
         loading = true
         failed = false
         let current = video
@@ -247,7 +250,7 @@ struct WatchView: View {
                 .font(.system(size: 19))
                 .foregroundColor(iconColor)
             Text(label)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(N.scaled(11.5, weight: .semibold))
                 .foregroundColor(labelColor)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
