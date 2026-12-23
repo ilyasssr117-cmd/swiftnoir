@@ -171,8 +171,7 @@ private final class IncrementalThumbDecoder: @unchecked Sendable {
     func preview(_ data: Data, maxPixel: Int) -> UIImage? {
         lock.lock()
         defer { lock.unlock() }
-        guard data.count >= lastDecodedBytes + 48 * 1024,
-              let source else { return nil }
+        guard data.count >= lastDecodedBytes + 48 * 1024 else { return nil }
         lastDecodedBytes = data.count
         CGImageSourceUpdateData(source, data as CFData, false)
         guard CGImageSourceGetCount(source) > 0 else { return nil }
