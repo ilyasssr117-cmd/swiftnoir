@@ -11,7 +11,11 @@ permissions:
 
 jobs:
   build-ios:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,7 +47,7 @@ jobs:
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: NOIR-IPA
+          name: NOIR-IPA-${{ matrix.runner }}
           path: NOIR.ipa
           if-no-files-found: error
 
