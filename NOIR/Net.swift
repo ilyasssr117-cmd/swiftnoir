@@ -340,12 +340,17 @@ let kMaxSegmentBytes = 16 * 1024 * 1024
 
 // MARK: - Streaming fetch with byte cap
 
-private struct RawResponse {
+private struct RawResponse: Sendable {
     let status: Int
     let headers: [String: String] // lowercased keys
     let data: Data
     let finalUrl: String
     let oversize: Bool
+}
+
+private enum FetchRace: Sendable {
+    case response(RawResponse?)
+    case timeout
 }
 
 private final class FetchDelegate: NSObject, URLSessionDataDelegate,
@@ -359,7 +364,7 @@ private final class FetchDelegate: NSObject, URLSessionDataDelegate,
     private var finished = false
     private var continuation: CheckedContinuation<RawResponse?, Never>?
     private var dataTask: URLSessionDataTask?
-    private var nextProgressBytes = 48 * 1024
+    private var nextProgressBytes = 32 * 1024
     private let onProgress: (@Sendable (Data) -> Void)?
     private let lock = NSLock()
 
@@ -387,11 +392,11 @@ private final class FetchDelegate: NSObject, URLSessionDataDelegate,
                 }
             }
         } onCancel: {
-            self.cancelCurrentRequest()
+            self.cancel()
         }
     }
 
-    private func cancelCurrentRequest() {
+    func cancel() {
         lock.lock()
         let task = dataTask
         lock.unlock()
@@ -432,7 +437,7 @@ private final class FetchDelegate: NSObject, URLSessionDataDelegate,
         }
         if self.onProgress != nil && data.count >= nextProgressBytes {
             preview = data
-            nextProgressBytes = data.count + 48 * 1024
+            nextProgressBytes = max(data.count + 128 * 1024, data.count * 2)
         }
         if data.count >= cap {
             // get() accepts a capped prefix; getBytes() rejects oversize.
@@ -469,13 +474,53 @@ private func makeSession(delegate: FetchDelegate) -> URLSession {
     return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
 }
 
+/// Enforce a real wall-clock deadline. URLRequest.timeoutInterval is an
+/// idle-data timeout on Apple platforms, so a server that trickles bytes can
+/// otherwise keep a search request alive far beyond the requested budget.
 private func rawFetch(_ request: URLRequest, cap: Int,
+                      timeout: TimeInterval? = nil,
                       onProgress: (@Sendable (Data) -> Void)? = nil) async -> RawResponse? {
+    let budget = timeout ?? request.timeoutInterval
+    guard budget.isFinite, budget > 0 else { return nil }
+
     let delegate = FetchDelegate(cap: cap, onProgress: onProgress)
     let session = makeSession(delegate: delegate)
-    let r = await delegate.run(session: session, request: request)
+    let fetchTask = Task {
+        await delegate.run(session: session, request: request)
+    }
+    let nanos = UInt64(max(0.01, budget) * 1_000_000_000)
+
+    let result = await withTaskCancellationHandler {
+        await withTaskGroup(of: FetchRace.self) { group in
+            group.addTask { .response(await fetchTask.value) }
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: nanos)
+                } catch {
+                    return .timeout
+                }
+                return .timeout
+            }
+
+            let winner = await group.next() ?? .timeout
+            group.cancelAll()
+            switch winner {
+            case .response(let response):
+                if response == nil { delegate.cancel() }
+                return response
+            case .timeout:
+                delegate.cancel()
+                fetchTask.cancel()
+                return nil
+            }
+        }
+    } onCancel: {
+        delegate.cancel()
+        fetchTask.cancel()
+    }
+
     session.finishTasksAndInvalidate()
-    return r
+    return result
 }
 
 // MARK: - Net
@@ -490,16 +535,21 @@ enum Net {
 
     static func get(_ url: String, referer: String = "",
                     timeout: TimeInterval = 6,
+                    queueTimeout: TimeInterval? = nil,
                     maxBytes: Int = kMaxBody,
                     cancelled: (() -> Bool)? = nil,
                     desktopUa: Bool = false,
                     extraHeaders: [String: String] = [:])
         async -> (status: Int, body: String, finalUrl: String)? {
         let startedAt = Date()
-        guard await pageGate.acquire(timeout: timeout) else { return nil }
+        guard await pageGate.acquire(timeout: queueTimeout ?? timeout) else { return nil }
         defer { pageGate.release() }
         if Task.isCancelled || cancelled?() == true { return nil }
-        let remaining = timeout - Date().timeIntervalSince(startedAt)
+        // Existing callers retain a single total budget. Search may provide a
+        // separate bounded queue wait so the second source wave still gets a
+        // full request timeout after the first 24 slots become available.
+        let remaining = queueTimeout == nil
+            ? timeout - Date().timeIntervalSince(startedAt) : timeout
         guard remaining > 0.05, let u = URL(string: url) else { return nil }
         NetStats.incPageGets()
         var req = URLRequest(url: u)
@@ -508,7 +558,7 @@ enum Net {
                            desktopUa: desktopUa)
         for (k, v) in extraHeaders { h[k] = v }
         for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
-        guard let r = await rawFetch(req, cap: maxBytes) else {
+        guard let r = await rawFetch(req, cap: maxBytes, timeout: remaining) else {
             Diag.note("net.get", URLError(.unknown))
             return nil
         }
@@ -541,7 +591,7 @@ enum Net {
         h["Content-Type"] = "application/json"
         for (k, v) in extraHeaders { h[k] = v }
         for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
-        guard let r = await rawFetch(req, cap: kMaxBody) else {
+        guard let r = await rawFetch(req, cap: kMaxBody, timeout: remaining) else {
             Diag.note("net.get", URLError(.unknown))
             return nil
         }
@@ -596,7 +646,7 @@ enum Net {
         for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
         // cap+1 so an exactly-maxBytes body is not flagged oversize
         // (Dart fails only when length > maxBytes).
-        guard let r = await rawFetch(req, cap: maxBytes + 1, onProgress: onProgress) else {
+        guard let r = await rawFetch(req, cap: maxBytes + 1, timeout: remaining, onProgress: onProgress) else {
             Diag.note("net.get", URLError(.unknown))
             return nil
         }
@@ -681,7 +731,7 @@ enum Net {
         var h = netHeaders(referer, forUrl: url, sessionCookies: true)
         h["Range"] = "bytes=0-511"
         for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
-        guard let r = await rawFetch(req, cap: 512) else { return (false, "", 0, []) }
+        guard let r = await rawFetch(req, cap: 512, timeout: 3) else { return (false, "", 0, []) }
         captureCookies(url: url, respHeaders: r.headers)
         let type = (r.headers["content-type"] ?? "").lowercased()
         if r.status == 403 || r.status == 404 || r.status == 410 {
