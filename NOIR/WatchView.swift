@@ -185,9 +185,7 @@ struct WatchView: View {
                 action(icon: fav ? "heart.fill" : "heart",
                        label: fav ? "Favorited" : "Favorite",
                        tint: fav ? N.red : nil) {
-                    if store.haptics {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    }
+                    Haptics.play(.light)
                     store.toggleFav(video)
                 }
                 downloadAction(task: task, downloaded: downloaded)
@@ -332,14 +330,16 @@ private struct DownloadProgressCard: View {
         }
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    // Two lines allowed: the full size must show
+                    // ("10.1 MB of 1..." truncation on the phone).
                     Text(label)
                         .font(N.caption)
                         .lineSpacing(N.captionLineSpacing)
                         .monospacedDigit()
                         .foregroundColor(N.text)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                     if task.state == .downloading && !task.speedLabel.isEmpty {
                         Text(task.speedLabel)
@@ -348,6 +348,7 @@ private struct DownloadProgressCard: View {
                             .monospacedDigit()
                             .foregroundColor(N.text)
                             .lineLimit(1)
+                            .layoutPriority(1)
                     }
                 }
                 GeometryReader { geo in

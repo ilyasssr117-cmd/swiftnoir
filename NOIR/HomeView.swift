@@ -86,6 +86,18 @@ struct HomeView: View {
             .padding(.horizontal, Layout.margin)
             .padding(.vertical, 4)
         }
+        // Edge fades: a cut-off chip must read as "more this way",
+        // not as a clipped label.
+        .mask {
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: .black, location: 0.04),
+                    .init(color: .black, location: 0.92),
+                    .init(color: .clear, location: 1),
+                ],
+                startPoint: .leading, endPoint: .trailing)
+        }
         // 52 container minus 4 vertical padding each side = 44 touch target.
         .frame(height: 52)
     }

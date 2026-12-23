@@ -32,19 +32,35 @@ struct SearchView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         Color.clear.frame(height: 0).id("searchTop")
-                        field
-                            .padding(.horizontal, Layout.margin)
-                            .padding(.vertical, 8)
                         content(proxy: proxy)
                     }
-                    .padding(.top, navBarRestingHeight)
+                    // NavBar + sticky field (44 + 8 + 8) stay pinned
+                    // above the scroll view, so the query is always
+                    // editable without scrolling back to the top
+                    // (Flutter scrolls the field away — same flaw;
+                    // this is the minimal fix).
+                    .padding(.top, navBarRestingHeight + 60)
                     .scrollOffsetMarker()
                 }
                 .scrollDismissesKeyboard(.immediately)
                 .noirScrollTracking(offset: $scrollOffset,
                                     minimized: $dockMinimized)
             }
-            NavBar(title: "Search", shrink: scrollOffset / 10)
+            VStack(spacing: 0) {
+                NavBar(title: "Search", shrink: scrollOffset / 10)
+                field
+                    .padding(.horizontal, Layout.margin)
+                    .padding(.vertical, 8)
+                    .background(N.bg.opacity(0.92))
+                    .overlay(alignment: .bottom) {
+                        LinearGradient(
+                            colors: [N.bg.opacity(0.55), .clear],
+                            startPoint: .top, endPoint: .bottom)
+                            .frame(height: 18)
+                            .offset(y: 18)
+                            .allowsHitTesting(false)
+                    }
+            }
         }
         .background(N.bg.ignoresSafeArea())
         .ignoresSafeArea(edges: .top)
@@ -88,6 +104,9 @@ struct SearchView: View {
                     .foregroundColor(N.text)
                     .tint(N.red)
                     .submitLabel(.search)
+                    .keyboardType(.webSearch)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
                     .focused($focused)
                     .onSubmit { search(text) }
                     .onChange(of: text) { onChanged($0) }
@@ -107,6 +126,8 @@ struct SearchView: View {
                 }
             }
             .frame(height: 44)
+            .contentShape(Rectangle())
+            .onTapGesture { focused = true }
             .background(N.fill)
             .overlay {
                 RoundedRectangle(cornerRadius: N.rField, style: .continuous)

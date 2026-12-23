@@ -56,45 +56,45 @@ eq("score channel+url 77",
        v("Sensual practice", url: "https://example.com/mewslut/video",
          channel: "mewslut"), query: "mewslut"), 77)
 eq("tier 77", SearchParser.tierOf(77), 0)
-eq("score intruder -28",
+eq("score intruder -48 (one term, missing penalized)",
    SearchParser.smartScore(v("Mia Steele special"),
-                           query: "valerica steele"), -28)
-eq("score real 27",
+                           query: "valerica steele"), -48)
+eq("score real 67 (all terms + exact phrase)",
    SearchParser.smartScore(v("Valerica Steele special"),
-                           query: "valerica steele"), 27)
+                           query: "valerica steele"), 67)
 let ranked = SearchParser.rankBatch(
     [v("Mia Steele special"), v("Valerica Steele special")],
     query: "valerica steele")
 eq("rank order", ranked.map { $0.title },
    ["Valerica Steele special", "Mia Steele special"])
 eq("rank keeps intruder", ranked.count, 2)
-eq("conflict excused by channel 47",
+eq("conflict excused by channel 77 (all terms via channel)",
    SearchParser.smartScore(v("Mia Steele special", channel: "Valerica Steele"),
-                           query: "valerica steele"), 47)
+                           query: "valerica steele"), 77)
 eq("no signal -18",
    SearchParser.smartScore(v("Reagan Foxx makes a deal"), query: "mewslut"),
    -18)
 eq("tier -18", SearchParser.tierOf(-18), 2)
-eq("norm mew_slut vs 'mew slut' 37",
+eq("norm mew_slut vs 'mew slut' 67 (both terms in url)",
    SearchParser.smartScore(
        v("Virtual classes", url: "https://example.com/mew_slut/classes"),
-       query: "mew slut"), 37)
+       query: "mew slut"), 67)
 eq("norm mew_slut vs mewslut 37",
    SearchParser.smartScore(
        v("Virtual classes", url: "https://example.com/mew_slut/classes"),
        query: "mewslut"), 37)
-eq("consensus 2 hosts 42",
+eq("consensus 2 hosts 82",
    SearchParser.smartScore(v("Valerica Steele special"),
-                           query: "valerica steele", sourcesCount: 2), 42)
-eq("consensus capped 57",
+                           query: "valerica steele", sourcesCount: 2), 82)
+eq("consensus capped 97",
    SearchParser.smartScore(v("Valerica Steele special"),
-                           query: "valerica steele", sourcesCount: 9), 57)
-eq("trust clamped high 30",
+                           query: "valerica steele", sourcesCount: 9), 97)
+eq("trust clamped high 70",
    SearchParser.smartScore(v("Valerica Steele special"),
-                           query: "valerica steele", trust: 5), 30)
-eq("trust clamped low 20",
+                           query: "valerica steele", trust: 5), 70)
+eq("trust clamped low 60",
    SearchParser.smartScore(v("Valerica Steele special"),
-                           query: "valerica steele", trust: -2), 20)
+                           query: "valerica steele", trust: -2), 60)
 
 let stable = StableResults(seed: [], query: "valerica steele")
 stable.addBatch([
@@ -118,7 +118,41 @@ consensus.addBatch([
 ])
 eq("consensus dedupes to 2", consensus.items.count, 2)
 eq("consensus shared first", consensus.items.first?.title, "Shared scene")
-eq("consensus shared score 52", consensus.items.first?.score, 52)
+eq("consensus shared score 82", consensus.items.first?.score, 82)
+
+// Multi-word coverage (2026-12-23 phone review): both-term items
+// outrank one-term and zero-term items regardless of consensus.
+let coverage = SearchParser.rankBatch([
+    v("Generic popular scene", url: "https://a.example.com/g1"),
+    v("Generic popular scene", url: "https://b.example.com/g2"),
+    v("Generic popular scene", url: "https://c.example.com/g3"),
+    v("Hijabi only here", url: "https://a.example.com/h1"),
+    v("Feet only here", url: "https://a.example.com/f1"),
+    v("Split terms scene", url: "https://a.example.com/hijabi-x",
+      tags: "feet"),
+    v("Hijabi feet worship", url: "https://a.example.com/hf1"),
+], query: "hijabi feet")
+eq("coverage both-term first (exact phrase)",
+   coverage.first?.title, "Hijabi feet worship")
+eq("coverage split-field both-term second",
+   coverage.dropFirst().first?.title, "Split terms scene")
+eq("coverage one-term below both-term",
+   Set(coverage.dropFirst(2).prefix(2).map { $0.title }),
+   Set(["Hijabi only here", "Feet only here"]))
+eq("coverage zero-term last despite consensus",
+   coverage.last?.title, "Generic popular scene")
+eq("coverage keeps everything", coverage.count, 7)
+eq("termCoverage feet/foot synonym",
+   SearchParser.termCoverage(v("Hijabi foot worship"),
+                             query: "hijabi feet"), 2)
+// Single-word exact name must not regress.
+let singleName = SearchParser.rankBatch([
+    v("Generic popular scene", url: "https://a.example.com/g1"),
+    v("Generic popular scene", url: "https://b.example.com/g2"),
+    v("Melkoneko special", url: "https://a.example.com/m1"),
+], query: "melkoneko")
+eq("single-word exact name first", singleName.first?.title,
+   "Melkoneko special")
 
 // MARK: - Duration parsing
 

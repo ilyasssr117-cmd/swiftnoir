@@ -413,6 +413,35 @@ enum SearchParser {
         return 0.7
     }
 
+    /// How many distinct query terms hit anywhere (title, channel,
+    /// tags, URL). A term hits as a whole token, at a token edge for
+    /// concatenated names ("hijabigirl"), or via the feet/foot
+    /// synonym. Multi-word ranking is coverage-first (2026-12-23
+    /// phone review: "hijabi feet" page 1 was mostly neither term,
+    /// because consensus/trust could outscore a both-term hit whose
+    /// terms were split across fields).
+    static func termCoverage(_ v: VideoItem, query: String) -> Int {
+        let qTokens = Array(Set(tokens(query)))
+        if qTokens.isEmpty { return 0 }
+        var fieldTokens: [String] = []
+        for f in [v.title, v.channel, v.tags, v.url] {
+            fieldTokens += tokens(f)
+        }
+        let tokenSet = Set(fieldTokens)
+        func hit(_ w: String) -> Bool {
+            if tokenSet.contains(w) { return true }
+            if w == "feet" && tokenSet.contains("foot") { return true }
+            if w == "foot" && tokenSet.contains("feet") { return true }
+            if w.count >= 4 {
+                for t in tokenSet where t.hasPrefix(w) || t.hasSuffix(w) {
+                    return true
+                }
+            }
+            return false
+        }
+        return qTokens.filter(hit).count
+    }
+
     /// The formula above for one item. [sourcesCount] = distinct hosts
     /// that returned this same video (title+duration) for this query.
     static func smartScore(_ v: VideoItem, query: String,
@@ -450,8 +479,21 @@ enum SearchParser {
         let consensus = sourcesCount <= 1
             ? 0 : min(30, max(0, 15 * (sourcesCount - 1)))
         let trustBonus = 10 * min(1.0, max(0.0, trust ?? sourceTrust(v.url)))
+        // Multi-word coverage: every term present is worth more than
+        // consensus+trust combined; each missing term is penalized.
+        // Single-word queries are untouched (exact-name behavior was
+        // already correct on the phone). Nothing is deleted either
+        // way — coverage only orders.
+        var coverageBonus = 0
+        if qTokens.count >= 2 {
+            let covered = termCoverage(v, query: query)
+            let distinct = Set(qTokens).count
+            coverageBonus = covered >= distinct
+                ? 30 : -20 * (distinct - covered)
+            if exactPhrase(v, query: query) { coverageBonus += 10 }
+        }
         let total = Double((channelMatch ? 40 : 0) + (urlTagsMatch ? 30 : 0)
-            + (titleMatch ? 20 : 0) + consensus)
+            + (titleMatch ? 20 : 0) + consensus + coverageBonus)
             + trustBonus
             - Double(conflict ? 35 : 0)
             - Double(signal ? 0 : 25)
@@ -499,12 +541,20 @@ enum SearchParser {
                 sourcesCount: counts["\(v.titleKey)|\(v.seconds)"] ?? 1)))
         }
         scored.sort { a, b in
+            // Coverage first: a both-term hit always outranks a
+            // one-term or zero-term item in the same batch, whatever
+            // consensus/trust say. Then exact phrase, tier, score.
+            let ca = termCoverage(a.1, query: query)
+            let cb = termCoverage(b.1, query: query)
+            if ca != cb { return ca > cb }
             let tier = tierOf(a.1.score) - tierOf(b.1.score)
             if tier != 0 { return tier < 0 }
+            if a.1.score != b.1.score { return a.1.score > b.1.score }
+            // Exact phrase only breaks score ties (its +10 is already
+            // in the score; it must not override consensus).
             let ea = exactPhrase(a.1, query: query) ? 1 : 0
             let eb = exactPhrase(b.1, query: query) ? 1 : 0
             if ea != eb { return eb < ea }
-            if a.1.score != b.1.score { return a.1.score > b.1.score }
             return a.0 < b.0
         }
         return scored.map { $0.1 }

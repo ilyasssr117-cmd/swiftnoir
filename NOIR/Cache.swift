@@ -222,11 +222,20 @@ final class ImageCache: @unchecked Sendable {
             return img
         }
         // Image gate, not the search page gate (Dart
-        // CachedNetworkImage likewise bypasses _pageGate).
-        guard let data = await Net.getImageBytes(url, referer: referer,
-                                                 timeout: 15,
-                                                 maxBytes: 8 * 1024 * 1024),
-              let img = downsample(data) else { return nil }
+        // CachedNetworkImage likewise bypasses _pageGate). Bounded
+        // retry: a stalled host must not hold a black card for the
+        // full 15s — 8s, then one retry without the referer (some
+        // CDNs 403 the page referer but serve the image bare).
+        var data = await Net.getImageBytes(url, referer: referer,
+                                           timeout: 8,
+                                           maxBytes: 8 * 1024 * 1024)
+        if data == nil {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            data = await Net.getImageBytes(url, referer: "",
+                                           timeout: 8,
+                                           maxBytes: 8 * 1024 * 1024)
+        }
+        guard let data, let img = downsample(data) else { return nil }
         // Store the downsampled JPEG, not the original poster.
         if let f = fileURL(url), let jpeg = img.jpegData(compressionQuality: 0.85) {
             try? jpeg.write(to: f)

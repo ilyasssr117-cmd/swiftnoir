@@ -93,14 +93,26 @@ struct NavBar: View {
         .background {
             ZStack {
                 if !opaque {
-                    Rectangle().fill(Glass.material(sigma: 18))
+                    Rectangle().fill(Glass.material(sigma: 22))
                 }
-                Rectangle().fill(bg.opacity(opaque ? 1 : 0.72 + 0.2 * t))
+                // Near-opaque once scrolled: at 0.72 the titles
+                // scrolling under stayed readable and looked clipped
+                // against the header (2026-12-23 phone review).
+                Rectangle().fill(bg.opacity(opaque ? 1 : 0.85 + 0.15 * t))
             }
             .ignoresSafeArea(edges: .top)
         }
         .overlay(alignment: .bottom) {
-            Rectangle().fill(N.line.opacity(t)).frame(height: 0.5)
+            VStack(spacing: 0) {
+                Rectangle().fill(N.line.opacity(t)).frame(height: 0.5)
+                // Fade edge: content dissolves under the bar instead
+                // of being cut by a hard line.
+                LinearGradient(colors: [bg.opacity(0.55 * t), .clear],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: 18)
+                    .offset(y: 18)
+            }
+            .allowsHitTesting(false)
         }
     }
 }

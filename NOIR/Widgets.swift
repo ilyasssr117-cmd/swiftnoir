@@ -83,7 +83,9 @@ struct VideoThumb: View {
     var video: VideoItem
     @State private var image: UIImage?
     @State private var failed = false
+    @State private var pulsing = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         // The placeholder colour defines the layout: it fills whatever
@@ -93,20 +95,34 @@ struct VideoThumb: View {
         // and is clipped instead of overflowing its frame (a
         // scaledToFill image inside a ZStack sizes the stack to the
         // filled size and spills past the intended bounds).
-        N.surface2
+        // Designed placeholder, never flat black: surface gradient
+        // with a pulsing play glyph while loading (phone review:
+        // black cards read as broken, not loading), steady glyph
+        // after a failed load.
+        LinearGradient(colors: [N.surface2, N.fill],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
             .overlay {
                 if let image {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
                         .transition(.opacity)
-                } else if failed {
+                } else {
                     Image(systemName: "play.rectangle")
                         .font(.system(size: 28))
                         .foregroundColor(N.faint)
+                        .opacity(failed || reduceMotion
+                                 ? 1 : (pulsing ? 1 : 0.35))
                 }
             }
             .clipped()
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 0.9)
+                    .repeatForever(autoreverses: true)) {
+                    pulsing = true
+                }
+            }
         .task(id: video.thumb) {
             let referer = video.referer.isEmpty ? video.url : video.referer
             if let loaded = await ImageCache.shared.image(url: video.thumb,
@@ -254,7 +270,7 @@ struct VideoCard: View {
     var related: [VideoItem] = []
     @ObservedObject private var store = Store.shared
     @Environment(\.colorScheme) private var colorScheme
-    @ScaledMetric(relativeTo: .body) private var scaled14: CGFloat = 14
+    @ScaledMetric(relativeTo: .body) private var scaledCard: CGFloat = 13.5
 
     var body: some View {
         NavigationLink(value: WatchRoute(video: video, related: related)) {
@@ -292,12 +308,38 @@ struct VideoCard: View {
                     .lineLimit(2)
                     .truncationMode(.tail)
                     .multilineTextAlignment(.leading)
-                    // Two title lines reserved (cellHeight title block),
-                    // so rows never jump with Dynamic Type.
-                    .frame(height: scaled14 * 1.25 * 2 + 2, alignment: .topLeading)
+                    // Exactly two title lines reserved at the card
+                    // font's own size/line-height, so one-line and
+                    // two-line titles align row to row.
+                    .frame(height: scaledCard * N.cardLineHeight * 2,
+                           alignment: .topLeading)
             }
         }
         .buttonStyle(TapStyle(pressedOpacity: 0.7))
+        // Native iOS long-press menu (no Material bottom sheet).
+        .contextMenu {
+            Button {
+                store.toggleFav(video)
+            } label: {
+                Label(store.isFav(video) ? "Remove Favorite" : "Favorite",
+                      systemImage: store.isFav(video)
+                          ? "heart.slash" : "heart")
+            }
+            Button {
+                UIPasteboard.general.string = video.url
+            } label: {
+                Label("Copy Link", systemImage: "link")
+            }
+            Button {
+                SaveToPhone.share(items: [video.url])
+            } label: {
+                Label("Share", systemImage: "square.and.arrow.up")
+            }
+        } preview: {
+            VideoThumb(video: video)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .frame(width: 320)
+        }
     }
 }
 

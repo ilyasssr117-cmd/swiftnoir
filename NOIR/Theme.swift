@@ -162,7 +162,9 @@ enum Layout {
     static var dockBottomGap: CGFloat { safeBottom > 14 ? safeBottom - 4 : 10 }
 
     /// Bottom padding that keeps scrolling content clear of the dock.
-    static var dockInset: CGFloat { N.dockBar + dockBottomGap + 24 }
+    /// +40 (was +24): on the phone the last row / pager still sat
+    /// half under the dock at full scroll (2026-12-23 review).
+    static var dockInset: CGFloat { N.dockBar + dockBottomGap + 40 }
 
     private static var keyWindow: UIWindow? {
         UIApplication.shared.connectedScenes

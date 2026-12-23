@@ -334,6 +334,7 @@ final class PlayerModel: ObservableObject {
         if size.width > 0 && size.height > 0 {
             aspectRatio = Double(size.width / size.height)
         }
+        refreshAspect(item: item)
         attachObservers(player: newPlayer, item: item)
         // Show + play as soon as ready; speed/seek run after playback
         // starts and never block the surface.
@@ -552,6 +553,25 @@ final class PlayerModel: ObservableObject {
             recover()
         } else {
             resetWatchdogBaselines(position: position)
+        }
+    }
+
+    /// Effective display aspect from the video track itself:
+    /// naturalSize with preferredTransform applied. presentationSize
+    /// alone can report the stored (rotated) dimensions, which made
+    /// fullscreen lock landscape for portrait video and show it
+    /// sideways with vertical controls (2026-12-23 phone review).
+    func refreshAspect(item: AVPlayerItem) {
+        Task { @MainActor [weak self] in
+            guard let track = try? await item.asset
+                .loadTracks(withMediaType: .video).first,
+                  let natural = try? await track.load(.naturalSize),
+                  let transform = try? await track.load(.preferredTransform)
+            else { return }
+            let effective = natural.applying(transform)
+            let w = abs(effective.width), h = abs(effective.height)
+            guard w > 0, h > 0 else { return }
+            self?.aspectRatio = Double(w / h)
         }
     }
 
@@ -1242,8 +1262,17 @@ private struct FullscreenPlayerView: View {
             .onAppear {
                 // playerOrientation: landscape, or portrait when the
                 // video itself is tall. Immersive sticky chrome.
+                if let item = model.player?.currentItem {
+                    model.refreshAspect(item: item)
+                }
                 OrientationLock.player(
                     portrait: model.aspectRatio > 0 && model.aspectRatio < 1)
+            }
+            .onChange(of: model.aspectRatio) { ar in
+                // Aspect can land after the cover appears (track
+                // metadata); re-lock so portrait video never stays
+                // sideways in a landscape mask.
+                OrientationLock.player(portrait: ar > 0 && ar < 1)
             }
             .onDisappear {
                 // browseOrientation: back to portrait, edge-to-edge.

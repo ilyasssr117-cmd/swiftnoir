@@ -30,7 +30,9 @@ enum Haptics {
 /// DragGesture would swallow scrolling, unlike Flutter's tap arena).
 struct Pressable<Content: View>: View {
     var pressedScale: CGFloat = 0.97
-    var haptic: Haptic = .light
+    /// iOS convention: haptics for selection/state change, not for
+    /// every tap. Callers opt in explicitly.
+    var haptic: Haptic = .none
     var semanticLabel: String?
     var onTap: (() -> Void)?
     var onLongPress: (() -> Void)?

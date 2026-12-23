@@ -162,6 +162,7 @@ struct ProgressBar: View {
                         paint(ctx: &ctx, size: size, fraction: fraction)
                     }
                     if dragFraction != nil && known {
+                        // Bubble centered on the thumb, clamped inside.
                         Text(fmtProgressTime(display))
                             .font(.system(size: labelFontSize, weight: .semibold).monospacedDigit())
                             .foregroundColor(.white)
@@ -170,9 +171,10 @@ struct ProgressBar: View {
                             .background(Color.black.opacity(0.75))
                             .clipShape(Capsule())
                             .frame(width: 60)
-                            .offset(x: min(max(fraction * width - 30, 0),
+                            .offset(x: min(max(Self.thumbX(fraction: fraction,
+                                                           width: width) - 30, 0),
                                            max(width - 60, 0)),
-                                    y: -10) // Dart: bottom: 34 in a 44pt box
+                                    y: -10)
                     }
                 }
                 .frame(width: width, height: 44) // full touch target, track centered
@@ -190,29 +192,48 @@ struct ProgressBar: View {
         }
     }
 
+    /// Track is inset by the thumb radius at both ends, so the
+    /// thumb is fully visible at 0% and 100% (it was half-clipped
+    /// at the left edge). Fraction <-> x mapping uses the inset
+    /// track everywhere: paint, gesture and bubble agree.
+    private static let trackInset: CGFloat = 8
+    private static func thumbX(fraction: Double, width: CGFloat) -> CGFloat {
+        trackInset + CGFloat(min(max(fraction, 0), 1))
+            * max(width - trackInset * 2, 0)
+    }
+    private static func fraction(x: CGFloat, width: CGFloat) -> Double {
+        let usable = max(width - trackInset * 2, 1)
+        return min(max(Double((x - trackInset) / usable), 0), 1)
+    }
+
     private func scrubGesture(width: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
                 guard canSeek, width > 0 else { return }
-                dragFraction = min(max(Double(value.location.x / width), 0), 1)
+                dragFraction = Self.fraction(x: value.location.x, width: width)
             }
             .onEnded { value in
                 guard canSeek, width > 0 else { dragFraction = nil; return }
                 // Tap and drag release both seek once, here.
-                let f = min(max(Double(value.location.x / width), 0), 1)
+                let f = Self.fraction(x: value.location.x, width: width)
                 dragFraction = nil
                 seekToFraction(f)
             }
     }
 
     private func paint(ctx: inout GraphicsContext, size: CGSize, fraction: Double) {
+        // Native iOS scrubber: thin track that does NOT expand or
+        // turn white while scrubbing; thumb grows only slightly.
         let dragging = dragFraction != nil
-        let trackH: CGFloat = dragging ? 5 : 3
+        let trackH: CGFloat = 3
         let cy = size.height / 2
         func span(_ from: Double, _ to: Double) -> Path {
-            Path(roundedRect: CGRect(x: from * size.width, y: cy - trackH / 2,
-                                     width: (to - from) * size.width, height: trackH),
-                 cornerRadius: trackH / 2)
+            let x0 = Self.thumbX(fraction: from, width: size.width)
+            let x1 = Self.thumbX(fraction: to, width: size.width)
+            return Path(roundedRect: CGRect(x: x0, y: cy - trackH / 2,
+                                            width: max(x1 - x0, 0),
+                                            height: trackH),
+                        cornerRadius: trackH / 2)
         }
         ctx.fill(span(0, 1), with: .color(.white.opacity(0.24))) // white24
         if known {
@@ -228,13 +249,10 @@ struct ProgressBar: View {
             ctx.fill(span(0, fraction),
                      with: .color(known ? Self.red : .white.opacity(0.38)))
         }
-        let thumbX = min(max(fraction * size.width, 0), size.width)
-        let thumbR: CGFloat = dragging ? 9 : 6
+        let thumbX = Self.thumbX(fraction: fraction, width: size.width)
+        let thumbR: CGFloat = dragging ? 7.5 : 6
         let thumb = Path(ellipseIn: CGRect(x: thumbX - thumbR, y: cy - thumbR,
                                            width: thumbR * 2, height: thumbR * 2))
         ctx.fill(thumb, with: .color(known ? Self.red : .white.opacity(0.38)))
-        if dragging {
-            ctx.stroke(thumb, with: .color(.white), lineWidth: 2)
-        }
     }
 }
