@@ -173,8 +173,7 @@ private final class IncrementalThumbDecoder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard updates < kMaxThumbnailProgressUpdates,
-              data.count >= lastDecodedBytes + 24 * 1024,
-              let source else { return nil }
+              data.count >= lastDecodedBytes + 24 * 1024 else { return nil }
         lastDecodedBytes = data.count
         updates += 1
         CGImageSourceUpdateData(source, data as CFData, false)
@@ -191,7 +190,7 @@ private final class IncrementalThumbDecoder: @unchecked Sendable {
     }
 }
 
-private typealias ThumbnailPreviewHandler = @MainActor @Sendable (UIImage) -> Void
+typealias ThumbnailPreviewHandler = @MainActor @Sendable (UIImage) -> Void
 
 final class ImageCache: @unchecked Sendable {
     static let shared = ImageCache()
