@@ -159,11 +159,35 @@ func parseDuration(_ raw: String) -> Int {
 
 // MARK: - Shared regex helpers (internal; used by Search/Streams)
 
+/// Drain Foundation temporaries now instead of when the thread next idles.
+@inline(__always)
+func noirPool<T>(_ body: () throws -> T) rethrows -> T {
+    #if canImport(ObjectiveC)
+    return try autoreleasepool(invoking: body)
+    #else
+    return try body()
+    #endif
+}
+
+/// Compile each pattern once. NSRegularExpression is thread-safe.
+private let rxCacheLock = NSLock()
+private var rxCache: [String: NSRegularExpression] = [:]
+func noirRegex(_ pattern: String,
+               _ options: NSRegularExpression.Options = []) -> NSRegularExpression? {
+    let key = "\(options.rawValue)|\(pattern)"
+    rxCacheLock.lock(); defer { rxCacheLock.unlock() }
+    if let hit = rxCache[key] { return hit }
+    guard let re = try? NSRegularExpression(pattern: pattern, options: options)
+    else { return nil }
+    if rxCache.count >= 128 { rxCache.removeAll() } // hard cap
+    rxCache[key] = re
+    return re
+}
+
 /// All matches as capture-group arrays (index 0 = whole match, nil = absent).
 func rxMatches(_ pattern: String, _ s: String,
                options: NSRegularExpression.Options = []) -> [[String?]] {
-    guard let re = try? NSRegularExpression(pattern: pattern, options: options)
-    else { return [] }
+    guard let re = noirRegex(pattern, options) else { return [] }
     let ns = s as NSString
     return re.matches(in: s, range: NSRange(location: 0, length: ns.length)).map { m in
         (0..<m.numberOfRanges).map { i in
@@ -186,8 +210,7 @@ func rxHas(_ pattern: String, _ s: String,
 /// Dart String.replaceAll(RegExp) with a literal replacement.
 func rxReplace(_ pattern: String, _ s: String, _ replacement: String,
                options: NSRegularExpression.Options = []) -> String {
-    guard let re = try? NSRegularExpression(pattern: pattern, options: options)
-    else { return s }
+    guard let re = noirRegex(pattern, options) else { return s }
     return re.stringByReplacingMatches(
         in: s, range: NSRange(location: 0, length: (s as NSString).length),
         withTemplate: NSRegularExpression.escapedTemplate(for: replacement))

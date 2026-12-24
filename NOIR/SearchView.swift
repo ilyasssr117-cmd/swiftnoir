@@ -354,6 +354,8 @@ struct SearchView: View {
         let trimmed = v.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty {
             loadTask?.cancel()
+            SearchEngine.shared.cancel(channel: "search")
+            query = ""
             searched = false
             loading = false
             videos = []
@@ -378,6 +380,8 @@ struct SearchView: View {
         } else if searched {
             // Back under the minimum: old results must not linger.
             loadTask?.cancel()
+            SearchEngine.shared.cancel(channel: "search")
+            query = ""
             searched = false
             loading = false
             videos = []
@@ -387,6 +391,10 @@ struct SearchView: View {
     private func clearField() {
         debounceTask?.cancel()
         loadTask?.cancel()
+        SearchEngine.shared.cancel(channel: "search")
+        query = ""
+        pageCache = [:]
+        donePages = []
         text = ""
         searched = false
         loading = false

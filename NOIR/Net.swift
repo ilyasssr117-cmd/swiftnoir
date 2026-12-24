@@ -209,7 +209,7 @@ private func parseHttpDate(_ v: String) -> Date? {
 
 /// Split by regex (Dart String.split(RegExp)).
 func rxSplit(_ pattern: String, _ s: String) -> [String] {
-    guard let re = try? NSRegularExpression(pattern: pattern) else { return [s] }
+    guard let re = noirRegex(pattern) else { return [s] }
     let ns = s as NSString
     var out: [String] = []
     var last = 0
@@ -407,8 +407,8 @@ struct NOIRResourceBudget: Equatable {
             thumbnailDiskFiles: low ? 120 : 160,
             thumbnailPrefetchCount: low ? 0 : 2,
             thumbnailMaxPixel: low ? 360 : 720,
-            maxSearchRawItems: low ? 600 : 1000,
-            maxSearchPoolItems: low ? 480 : 800,
+            maxSearchRawItems: low ? 1200 : 1600,
+            maxSearchPoolItems: low ? 600 : 900,
             maxSourcePageItems: low ? 48 : 64,
             maxCumulativeItems: low ? 48 : 64,
             searchPoolEntries: low ? 2 : 3,

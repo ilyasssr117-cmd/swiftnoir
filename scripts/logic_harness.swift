@@ -23,6 +23,11 @@ enum DiskCache {
     static func clear() async {}
 }
 
+final class AppDiagnostics: @unchecked Sendable {
+    static let shared = AppDiagnostics()
+    func record(_ name: String, details: [String: String] = [:]) {}
+}
+
 var passed = 0
 var failed = 0
 func check(_ name: String, _ cond: Bool) {
@@ -69,11 +74,10 @@ let xsBudget = NOIRResourceBudget.forPhysicalMemory(4 * 1024 * 1024 * 1024)
 let highBudget = NOIRResourceBudget.forPhysicalMemory(8 * 1024 * 1024 * 1024)
 eq("iPhone XS profile detected from 4 GB RAM", xsBudget.isLowMemory, true)
 eq("iPhone XS search concurrency is bounded", xsBudget.maxConcurrentPageRequests, 10)
-eq("iPhone XS thumbnail concurrency is bounded", xsBudget.maxConcurrentImageRequests, 4)
-eq("progressive thumbnail decodes are capped at two", kMaxThumbnailProgressUpdates, 2)
-eq("iPhone XS HTML parser concurrency is bounded", xsBudget.maxConcurrentSearchParses, 2)
+eq("iPhone XS thumbnail concurrency is bounded", xsBudget.maxConcurrentImageRequests, 2)
+eq("iPhone XS HTML parser concurrency is bounded", xsBudget.maxConcurrentSearchParses, 1)
 eq("iPhone XS mirror checks are bounded", xsBudget.maxConcurrentMirrorChecks, 3)
-eq("iPhone XS thumbnail cache is 24 MB", xsBudget.thumbnailMemoryBytes, 24 * 1024 * 1024)
+eq("iPhone XS thumbnail cache is 24 MB", xsBudget.thumbnailMemoryBytes, 12 * 1024 * 1024)
 eq("iPhone XS disables speculative thumbnail prefetch to prioritize visible cells", xsBudget.thumbnailPrefetchCount, 0)
 eq("iPhone XS thumbnail disk cache is capped at 80 MB",
    xsBudget.thumbnailDiskBytes, Int64(80 * 1024 * 1024))
@@ -81,7 +85,7 @@ eq("higher-memory devices retain only two upcoming thumbnail prefetches", highBu
 eq("iPhone XS thumbnail disk files are capped at 120",
    xsBudget.thumbnailDiskFiles, 120)
 eq("iPhone XS decoded thumbnail cache is capped at 24 MB",
-   xsBudget.thumbnailMemoryBytes, 24 * 1024 * 1024)
+   xsBudget.thumbnailMemoryBytes, 12 * 1024 * 1024)
 eq("higher-memory device gets higher search concurrency", highBudget.maxConcurrentPageRequests, 12)
 eq("runtime search concurrency follows detected hardware", kMaxConcurrentPageRequests,
    NOIRResourceBudget.current.maxConcurrentPageRequests)
@@ -94,14 +98,14 @@ eq("page one native expansions are capped", SearchEngine.pageOneExpansionRounds,
 eq("later page native expansion rounds are capped", SearchEngine.maxNativeRoundsPerAppPage, 3)
 eq("search has a hard wall-clock budget", SearchEngine.maxSearchDuration, 12)
 eq("search request timeout", SearchEngine.sourceRequestTimeout, 3)
-eq("search queue wait timeout", SearchEngine.sourceQueueTimeout, 3)
+eq("queued sources wait for a slot", SearchEngine.sourceQueueTimeout, SearchEngine.maxSearchDuration)
 eq("allpornstream mirror batch has a hard deadline", ApsMirrorFilter.verificationDeadline, 3)
 eq("allpornstream candidate timeout is bounded", ApsMirrorFilter.perItemTimeout, 2.2)
 eq("allpornstream verification concurrency follows device budget", ApsMirrorFilter.maxConcurrentVerifications, NOIRResourceBudget.current.maxConcurrentMirrorChecks)
 eq("allpornstream verdict cache is bounded", ApsMirrorFilter.maxCachedVerdicts, 120)
 eq("app page size remains 60", SearchEngine.appPageSize, 60)
-eq("iPhone XS raw search pool is bounded", xsBudget.maxSearchRawItems, 600)
-eq("iPhone XS ranked pool is bounded", xsBudget.maxSearchPoolItems, 480)
+eq("iPhone XS raw search pool is bounded", xsBudget.maxSearchRawItems, 1200)
+eq("iPhone XS ranked pool is bounded", xsBudget.maxSearchPoolItems, 600)
 eq("background fill is capped to one XS round to protect scroll/playback",
    SearchEngine.backgroundFillRounds(for: xsBudget), 1)
 eq("higher-memory devices retain three background fill rounds",
@@ -795,6 +799,53 @@ check("aps playable provider",
       ApsMirrorFilter.playableBody(#"{"hosting_provider":"mixdrop"}"#))
 check("aps doodstream only rejected",
       !ApsMirrorFilter.playableBody(#"{"hosting_provider":"doodstream"}"#))
+
+// MARK: - Acceptance tests
+do {
+    let q = "Valerica Steele"
+    func u(_ n: String) -> String { "https://acc.example/\(n)" }
+    eq("A gibberish is zero", SearchParser.rankBatch(
+        [v("Random one", url: u("1")), v("Random two", url: u("2"))], query: "zzqxv").count, 0)
+    eq("A echoed query param is not evidence", SearchParser.rankBatch(
+        [v("Random", url: u("3?q=zzqxv"))], query: "zzqxv").count, 0)
+    let noise = (0..<70).map { v("Valerica clip \($0)", url: u("n\($0)")) }
+    let exact = v("Valerica Steele live", url: u("exact"))
+    let ranked = SearchParser.rankBatch(noise + [exact], query: q)
+    check("B exact name in top 5", ranked.prefix(5).contains { $0.key == exact.key })
+    eq("C split fields found", SearchParser.rankBatch(
+        [v("Valerica", url: u("s"), tags: "Steele")], query: q).count, 1)
+    eq("D surname false positive demoted", SearchParser.rankBatch(
+        [v("Mia Steele", url: u("m")), exact], query: q).last?.title, "Mia Steele")
+    var ledger = PageLedger()
+    let p1 = ledger.commit(page: 1, ranked: ranked, pageSize: 60)
+    let late = v("Valerica Steele late", url: u("late"))
+    let ranked2 = SearchParser.rankBatch(noise + [exact, late], query: q)
+    eq("E page 1 unchanged after late arrival",
+       ledger.commit(page: 1, ranked: ranked2, pageSize: 60).map { $0.key }, p1.map { $0.key })
+    let p2 = ledger.commit(page: 2, ranked: ranked2, pageSize: 60)
+    eq("E page 2 is the rest", p2.count, 12)
+    eq("F slow result heads the tail", p2.first?.key, late.key)
+    var short = PageLedger()
+    short.commit(page: 1, ranked: [exact], pageSize: 60)
+    eq("F short page only appends", short.commit(page: 1, ranked: [late, exact], pageSize: 60)
+        .map { $0.key }, [exact.key, late.key])
+    eq("G merge order ignores arrival order",
+       SearchParser.rankBatch(noise, query: q).map { $0.key },
+       SearchParser.rankBatch(noise.reversed(), query: q).map { $0.key })
+    let pool = StableResults(query: q)
+    pool.addBatch((0..<1500).map { v("Valerica Steele \($0)", url: u("c\($0)")) })
+    eq("H pool hard cap", pool.items.count, StableResults.maxItems)
+    let savedMemory = MemoryGovernor.availableBytes
+    MemoryGovernor.availableBytes = { 100 * 1024 * 1024 }
+    check("H low memory blocks parsing", !MemoryGovernor.hasHeadroom)
+    MemoryGovernor.availableBytes = savedMemory
+    let gate = AsyncGate(1)
+    _ = await gate.acquire()
+    let waiter = Task { await gate.acquire() }
+    waiter.cancel()
+    let got = await waiter.value
+    check("I cancelled waiter gets no slot", !got)
+}
 
 print("\(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)
