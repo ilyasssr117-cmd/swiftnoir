@@ -95,8 +95,8 @@ diff -ru orig/NOIR/Net.swift swiftnoir-main/NOIR/Net.swift
              searchPoolEntries: low ? 2 : 3,
 diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
 --- orig/NOIR/Search.swift	2026-12-24 12:44:54.054497453 +0000
-+++ swiftnoir-main/NOIR/Search.swift	2026-12-24 12:45:20.201983529 +0000
-@@ -1,4 +1,71 @@
++++ swiftnoir-main/NOIR/Search.swift	2026-12-24 13:42:48.269080090 +0000
+@@ -1,4 +1,83 @@
  import Foundation
 +#if os(iOS)
 +import os
@@ -130,6 +130,18 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
 +struct PageLedger {
 +    static let maxPages = 20
 +    private(set) var pages: [[VideoItem]] = []
++
++    /// Set once the reader has engaged or loading ended: no more re-ranking.
++    var isFrozen = false
++
++    /// While page 1 is the only page and not frozen, rebuild it from the
++    /// best cards so far. Displaced cards stay unseen, so they lead page 2.
++    @discardableResult
++    mutating func replaceLive(ranked: [VideoItem], pageSize: Int) -> [VideoItem] {
++        guard !isFrozen, pages.count <= 1, !ranked.isEmpty else { return items(1) }
++        pages = []
++        return commit(page: 1, ranked: ranked, pageSize: pageSize)
++    }
 +
 +    var itemCount: Int { pages.reduce(0) { $0 + $1.count } }
 +
@@ -168,7 +180,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
  
  // Port of search.dart. HTML parsing is CPU heavy (a search page can
  // be 1 MB of markup); it runs detached so scrolling never stalls.
-@@ -215,9 +282,14 @@
+@@ -215,9 +294,14 @@
          nodeCount += 1
      }
      while i < n && nodeCount < maxHTMLDOMNodes && !Task.isCancelled {
@@ -183,7 +195,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
              break
          }
          if lt.location > i {
-@@ -267,7 +339,7 @@
+@@ -267,7 +351,7 @@
              if c != 32 && c != 9 && c != 10 && c != 13 { prevNonSpace = c }
              j += 1
          }
@@ -192,7 +204,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
          var inside = ns.substring(with: NSRange(location: lt.location + 1,
                                                  length: gtLocation - lt.location - 1))
          i = gtLocation + 1
-@@ -315,6 +387,8 @@
+@@ -315,6 +399,8 @@
              continue
          }
          if stack.count < 512 { stack.append(el) }
@@ -201,7 +213,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
      }
      return root
  }
-@@ -392,7 +466,12 @@
+@@ -392,7 +478,12 @@
              return percentDecode(raw) ?? raw
          }
          let path = c.percentEncodedPath.removingPercentEncoding ?? c.path
@@ -215,7 +227,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
              .joined(separator: " ")
          return "\(path) \(query)"
      }
-@@ -581,28 +660,48 @@
+@@ -581,28 +672,48 @@
              return (index, tier, item)
          }
          let counts = countsOverride ?? consensusCounts(eligible.map { $0.2 })
@@ -286,7 +298,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
      }
  
      static func relevant(_ v: VideoItem, query: String) -> Bool {
-@@ -706,6 +805,14 @@
+@@ -706,6 +817,14 @@
                !uniqueTokens(query).isEmpty,
                items.contains(where: { termCoverage($0, query: query) > 0 })
          else { return [] }
@@ -301,7 +313,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
          let confirmation = queryConfirmationKey(query)
          return items.map { $0.withSourceQueryConfirmation(confirmation) }
      }
-@@ -872,8 +979,13 @@
+@@ -872,8 +991,13 @@
          if Task.isCancelled { return [] }
          var out: [VideoItem] = []
          var seen = Set<String>()
@@ -317,7 +329,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
              guard let href = a.attrs["href"], !href.isEmpty,
                    !href.hasPrefix("#"), !href.hasPrefix("javascript")
              else { continue }
-@@ -900,7 +1012,11 @@
+@@ -900,7 +1024,11 @@
              item = item.withScore(smartScore(item, query: query))
              if seen.insert(item.key).inserted { out.append(item) }
              if out.count >= 40 { break }
@@ -329,7 +341,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
          return trustSiteResults(out, query: query, pageUrl: pageUrl,
                                  allowNoTermEvidence: allowNoTermEvidence)
      }
-@@ -1020,7 +1136,7 @@
+@@ -1020,7 +1148,7 @@
  /// cache preserves already-visited 60-item slices; the underlying search
  /// collection itself is never treated as source-page-sized blocks.
  final class StableResults {
@@ -338,7 +350,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
      let query: String
      private var _items: [VideoItem] = []
      private(set) var painted = false
-@@ -1359,6 +1475,7 @@
+@@ -1359,6 +1487,7 @@
      case result(SearchSourceCompletion)
      case firstPaintDeadline
      case blockingDeadline
@@ -346,7 +358,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
  }
  
  /// Mailbox used by a blocking search turn to observe unstructured source
-@@ -1397,6 +1514,10 @@
+@@ -1397,6 +1526,10 @@
      func finish() { continuation.finish() }
  }
  
@@ -357,18 +369,18 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
  private let searchHTMLParseGate = AsyncGate(
      NOIRResourceBudget.current.maxConcurrentSearchParses)
  
-@@ -1424,7 +1545,9 @@
+@@ -1424,7 +1557,9 @@
      static let maxSearchDuration: TimeInterval =
          NOIRResourceBudget.current.isLowMemory ? 20 : 12
      static let sourceRequestTimeout: TimeInterval = 3
 -    static let sourceQueueTimeout: TimeInterval = 3
 +    static let sourceQueueTimeout: TimeInterval = maxSearchDuration
 +    /// Once something is painted, stop blocking here; tasks keep running.
-+    static let softSearchDeadline: TimeInterval = 8
++    static let softSearchDeadline: TimeInterval = 12
      static let sourceParseQueueTimeout: TimeInterval =
          NOIRResourceBudget.current.isLowMemory ? 14 : 3
      static let maxNativeRoundsPerAppPage = 3
-@@ -1434,7 +1557,7 @@
+@@ -1434,7 +1569,7 @@
          // On 4 GB devices, do not launch speculative native-page work after
          // the first-page source sweep. Explicit app-page requests can fetch
          // the next page when the user asks for it.
@@ -377,7 +389,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
      }
      static let maxBackgroundFillRounds =
          backgroundFillRounds(for: NOIRResourceBudget.current)
-@@ -1459,9 +1582,9 @@
+@@ -1459,9 +1594,9 @@
          // A hard ceiling prevents slow/broad queries from retaining every
          // card returned by every source-native page.
          var rawItems: [VideoItem] = []
@@ -389,7 +401,16 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
          var loadedPageOne = false
  
          var hasMoreHosts: Set<String> {
-@@ -1502,19 +1625,22 @@
+@@ -1491,6 +1626,8 @@
+     private var sourcePageCumulative: [String: [VideoItem]] = [:]
+     private var cumulativeOrder: [String] = []
+     private var gens: [String: Int] = [:]
++    private var engagedChannels: Set<String> = []
++    private var slowHosts: Set<String> = [] // at most one per source
+     private var activeQueries: [String: String] = [:]
+     private var sourceTasks: [String: ActiveSourceTask] = [:]
+     private var lateSourceResults: [String: [SearchSourceCompletion]] = [:]
+@@ -1502,19 +1639,22 @@
      /// iOS memory warnings stop non-visible search work and discard temporary
      /// native-page state while keeping already displayed/cached app pages.
      func handleMemoryWarning() {
@@ -421,10 +442,26 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
          sourcePageCumulative.removeAll()
          cumulativeOrder.removeAll()
          lock.unlock()
-@@ -1522,6 +1648,20 @@
+@@ -1522,6 +1662,36 @@
          fillWork.forEach { $0.cancel() }
      }
  
++    /// The reader scrolled or tapped: stop moving cards under their finger.
++    func lockPage(channel: String) {
++        lock.lock(); engagedChannels.insert(channel); lock.unlock()
++    }
++
++    private func isLive(_ channel: String, _ page: Int, _ ledger: PageLedger) -> Bool {
++        lock.lock(); defer { lock.unlock() }
++        return channel == "search" && page == 1 && !ledger.isFrozen
++            && ledger.pages.count <= 1 && !engagedChannels.contains(channel)
++    }
++
++    private func hostTimeout(_ host: String) -> TimeInterval {
++        lock.lock(); defer { lock.unlock() }
++        return slowHosts.contains(host) ? 6 : Self.sourceRequestTimeout
++    }
++
 +    /// The field was cleared: stop this channel's network and parse work.
 +    func cancel(channel: String) {
 +        lock.lock()
@@ -442,7 +479,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
      private func isStale(_ channel: String, _ gen: Int) -> Bool {
          lock.lock(); defer { lock.unlock() }
          return gens[channel] != gen
-@@ -1576,15 +1716,8 @@
+@@ -1576,15 +1746,8 @@
          lock.lock()
          if pools[key] == nil { poolOrder.append(key) }
          var merged = pools[key] ?? value
@@ -460,7 +497,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
          for (host, progress) in value.sourceProgress {
              if var existing = merged.sourceProgress[host] {
                  existing.merge(progress)
-@@ -1593,15 +1726,9 @@
+@@ -1593,15 +1756,9 @@
                  merged.sourceProgress[host] = progress
              }
          }
@@ -478,7 +515,17 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
          merged.loadedPageOne = merged.loadedPageOne || value.loadedPageOne
          pools[key] = merged
          while poolOrder.count > Self.poolEntries {
-@@ -1708,18 +1835,20 @@
+@@ -1689,6 +1846,9 @@
+                 break
+             }
+         }
++        if case .retryableFailure = completion.outcome {
++            slowHosts.insert(completion.source.host) // retry gets longer
++        }
+         let listeners = active.listeners
+         lock.unlock()
+ 
+@@ -1708,18 +1868,20 @@
          lock.lock()
          let obsoleteSourceTasks = sourceTasks.values
              .filter {
@@ -504,20 +551,22 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
              lateSourceResults.removeValue(forKey: key)
              lateSourceItemCounts.removeValue(forKey: key)
          }
-@@ -1758,6 +1887,12 @@
+@@ -1758,7 +1920,13 @@
              if isStale(channel, gen) { return .cancelled }
              let remaining = sourceDeadline.timeIntervalSinceNow
              guard remaining > 0.05 else { break }
+-            let requestTimeout = min(Self.sourceRequestTimeout, remaining)
 +            guard await searchBodyGate.acquire(timeout: remaining) else {
 +                sawRequestFailure = true
 +                break
 +            }
 +            defer { searchBodyGate.release() } // end of this iteration
 +            if Task.isCancelled || isStale(channel, gen) { return .cancelled }
-             let requestTimeout = min(Self.sourceRequestTimeout, remaining)
++            let requestTimeout = min(hostTimeout(s.host), remaining)
              let queueTimeout = min(Self.sourceQueueTimeout, remaining)
              let response = await Net.get(
-@@ -1799,6 +1934,11 @@
+                 url, referer: url, timeout: requestTimeout,
+@@ -1799,6 +1967,11 @@
                  sawRequestFailure = true
                  continue
              }
@@ -529,7 +578,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
              AppDiagnostics.shared.record("Search HTML parse started", details: [
                  "bodyBytes": "\(response.body.utf8.count)",
                  "page": "\(page)"
-@@ -1877,7 +2017,9 @@
+@@ -1877,7 +2050,9 @@
          requests: [(index: Int, source: SourceDef, page: Int)],
          firstPaintAfter: TimeInterval? = nil,
          cancelAfter: TimeInterval? = nil,
@@ -540,7 +589,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
      ) async -> [SearchSourceCompletion] {
          guard !requests.isEmpty else { return [] }
          let mailbox = SearchRoundMailbox(expected: requests.count)
-@@ -1904,6 +2046,16 @@
+@@ -1904,6 +2079,16 @@
              }
          }
  
@@ -557,7 +606,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
          var completed: [SearchSourceCompletion] = []
          var firstPaintReached = firstPaintAfter == nil
          var lastEmission = Date.distantPast
-@@ -1921,6 +2073,18 @@
+@@ -1921,6 +2106,18 @@
                      lastEmission = Date()
                      onPartial(completed.sorted { $0.index < $1.index })
                  }
@@ -576,7 +625,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
              case .firstPaintDeadline:
                  firstPaintReached = true
                  onPartial?(completed.sorted { $0.index < $1.index })
-@@ -1940,14 +2104,36 @@
+@@ -1940,52 +2137,69 @@
          }
          paintTimer?.cancel()
          waitTimer?.cancel()
@@ -617,7 +666,8 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
      }
  
      private func commitProgress(
-@@ -1955,37 +2141,29 @@
+-        _ pool: inout PoolEntry, query: String, page: Int,
++        _ pool: inout PoolEntry, query: String, channel: String, page: Int,
          additional: [VideoItem], onHasNext: ((Bool) -> Void)?,
          yield: ([VideoItem]) -> Void
      ) -> Bool {
@@ -649,17 +699,20 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
 +        var preview = pool
 +        appendBounded(additional, to: &preview)
 +        let ranked = rankedPool(preview.rawItems, query: query)
-+        let before = pool.ledger.items(page)
-+        // Early waves show exact matches only, when any exist. Weaker cards
-+        // fill the page when the blocking window ends.
-+        var accept: (VideoItem) -> Bool = { _ in true }
-+        if page == 1 && (!before.isEmpty
-+            || ranked.contains { SearchParser.strongMatch($0, query: query) }) {
-+            accept = { SearchParser.strongMatch($0, query: query) }
++        let before = pool.ledger.items(page).map { $0.key }
++        let pageItems: [VideoItem]
++        if isLive(channel, page, pool.ledger) {
++            // Cards already shown (e.g. from cache) compete too.
++            appendBounded(pool.ledger.items(1), to: &preview)
++            pageItems = pool.ledger.replaceLive(
++                ranked: rankedPool(preview.rawItems, query: query),
++                pageSize: Self.appPageSize)
++        } else {
++            if page == 1 { pool.ledger.isFrozen = true }
++            pageItems = pool.ledger.commit(
++                page: page, ranked: ranked, pageSize: Self.appPageSize)
 +        }
-+        let pageItems = pool.ledger.commit(
-+            page: page, ranked: ranked, pageSize: Self.appPageSize, accept: accept)
-+        guard !pageItems.isEmpty, pageItems.count != before.count else { return false }
++        guard !pageItems.isEmpty, pageItems.map({ $0.key }) != before else { return false }
 +        onHasNext?(!pool.hasMoreHosts.isEmpty || !pool.ledger.unseen(ranked).isEmpty)
 +        rememberPool("search-pool-v8|\(query.lowercased())", pool)
          yield(pageItems)
@@ -673,7 +726,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
          let consensus = SearchParser.consensusCounts(eligible)
          let deduped = StableResults.dedupeBatch(eligible, query: query)
          return Array(SearchParser.rankBatch(
-@@ -2059,7 +2237,7 @@
+@@ -2059,7 +2273,7 @@
  
          for _ in 0..<Self.maxBackgroundFillRounds {
              guard !Task.isCancelled, !isStale(channel, gen),
@@ -682,7 +735,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
              let requests = pendingRequests(from: state).filter { request in
                  retryWindow.shouldAttempt(
                      host: request.source.host, page: request.page)
-@@ -2116,8 +2294,8 @@
+@@ -2116,8 +2330,8 @@
          }
  
          let normalized = q.lowercased()
@@ -693,7 +746,15 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
  
          // App-page changes for the same query share a generation. A genuinely
          // different query advances it and cancels only the obsolete query's
-@@ -2143,42 +2321,37 @@
+@@ -2126,6 +2340,7 @@
+         if activeQueries[channel] != normalized {
+             gens[channel] = (gens[channel] ?? 0) + 1
+             activeQueries[channel] = normalized
++            engagedChannels.remove(channel)
+         }
+         let gen = gens[channel] ?? 1
+         lock.unlock()
+@@ -2143,42 +2358,37 @@
              cachedPage = Entry(items: disk.items, at: disk.at)
              remember(pageKey, disk.items)
          }
@@ -759,7 +820,12 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
          }
  
          // Merge completions from requests that outlived a previous page's
-@@ -2204,7 +2377,9 @@
+@@ -2200,11 +2410,13 @@
+                     guard !self.isStale(channel, gen) else { return }
+                     let incoming = partial.flatMap(\.items)
+                     if self.commitProgress(
+-                        &poolState, query: q, page: page,
++                        &poolState, query: q, channel: channel, page: page,
                          additional: incoming, onHasNext: onHasNext, yield: yield) {
                          shownCached = true
                      }
@@ -770,7 +836,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
              if isStale(channel, gen) { return }
              for completion in completed { apply(completion, to: &poolState) }
              for completion in takeLateSourceResults(poolKey) {
-@@ -2217,19 +2392,17 @@
+@@ -2217,11 +2429,33 @@
          }
  
          var ranked = rankedPool(poolState.rawItems, query: q)
@@ -779,10 +845,36 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
 -        if poolState.didCommitFirstPage {
 -            ranked = SearchParser.preserveCommittedPrefix(
 -                ranked, prefix: poolState.committedPrefix)
--        }
++
++        // Give timed-out sites one longer try while page 1 can still change.
++        if isLive(channel, page, poolState.ledger),
++           Date().timeIntervalSince(searchStartedAt) < Self.softSearchDeadline {
++            let retries = pendingRequests(from: poolState).filter {
++                $0.page == 1
++                    && (poolState.sourceProgress[$0.source.host]?.retriesOnCurrentPage ?? 0) > 0
++            }
++            let round = await fetchRound(
++                query: q, poolKey: poolKey, channel: channel, gen: gen,
++                requests: retries,
++                cancelAfter: max(0.05, Self.softSearchDeadline
++                    - Date().timeIntervalSince(searchStartedAt)),
++                onPartial: { partial in
++                    guard !self.isStale(channel, gen) else { return }
++                    if self.commitProgress(
++                        &poolState, query: q, channel: channel, page: page,
++                        additional: partial.flatMap(\.items),
++                        onHasNext: onHasNext, yield: yield) {
++                        shownCached = true
++                    }
++                })
++            if isStale(channel, gen) { return }
++            for completion in round { apply(completion, to: &poolState) }
++            rememberPool(poolKey, poolState)
++            ranked = rankedPool(poolState.rawItems, query: q)
+         }
  
          // These limits govern only how long this UI turn blocks. Any source
-         // request not completed by the deadline remains alive in the task
+@@ -2229,7 +2463,10 @@
          // registry and can be joined by background fill or the next app page.
          let roundLimit = page == 1
              ? Self.maxPageOneRounds : Self.maxNativeRoundsPerAppPage
@@ -794,7 +886,12 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
                !poolState.hasMoreHosts.isEmpty,
                nativeRounds < roundLimit,
                Date().timeIntervalSince(searchStartedAt) < Self.maxSearchDuration,
-@@ -2251,7 +2424,10 @@
+@@ -2247,11 +2484,14 @@
+                     guard !self.isStale(channel, gen) else { return }
+                     let incoming = partial.flatMap(\.items)
+                     if self.commitProgress(
+-                        &poolState, query: q, page: page,
++                        &poolState, query: q, channel: channel, page: page,
                          additional: incoming, onHasNext: onHasNext, yield: yield) {
                          shownCached = true
                      }
@@ -806,7 +903,7 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
              if isStale(channel, gen) { return }
              for completion in round { apply(completion, to: &poolState) }
              for completion in takeLateSourceResults(poolKey) {
-@@ -2260,30 +2436,16 @@
+@@ -2260,30 +2500,19 @@
              nativeRounds += 1
              rememberPool(poolKey, poolState)
              ranked = rankedPool(poolState.rawItems, query: q)
@@ -829,8 +926,11 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
 -            poolState.committedPrefix = Array(ranked.prefix(committedCount))
 -        }
 -        poolState.didCommitFirstPage = true
-+        let pageItems = poolState.ledger.commit(
-+            page: page, ranked: ranked, pageSize: Self.appPageSize)
++        let pageItems = isLive(channel, page, poolState.ledger)
++            ? poolState.ledger.replaceLive(ranked: ranked, pageSize: Self.appPageSize)
++            : poolState.ledger.commit(
++                page: page, ranked: ranked, pageSize: Self.appPageSize)
++        if page == 1 { poolState.ledger.isFrozen = true }
          rememberPool(poolKey, poolState)
  
 -        let hasNext = ranked.count > page * Self.appPageSize
@@ -844,8 +944,28 @@ diff -ru orig/NOIR/Search.swift swiftnoir-main/NOIR/Search.swift
              remember(pageKey, pageItems)
 diff -ru orig/NOIR/SearchView.swift swiftnoir-main/NOIR/SearchView.swift
 --- orig/NOIR/SearchView.swift	2026-12-24 12:44:54.054671057 +0000
-+++ swiftnoir-main/NOIR/SearchView.swift	2026-12-24 12:45:36.745317130 +0000
-@@ -354,6 +354,8 @@
++++ swiftnoir-main/NOIR/SearchView.swift	2026-12-24 13:42:40.963904019 +0000
+@@ -58,6 +58,9 @@
+                     .scrollOffsetMarker()
+                 }
+                 .scrollDismissesKeyboard(.immediately)
++                .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in
++                    SearchEngine.shared.lockPage(channel: "search")
++                })
+                 .noirScrollTracking(offset: $scrollOffset,
+                                     minimized: $dockMinimized)
+             }
+@@ -115,6 +118,9 @@
+         } else {
+             VideoGrid(videos: videos, top: 8,
+                       bottom: maxPage > 1 ? 4 : nil)
++                .simultaneousGesture(TapGesture().onEnded {
++                    SearchEngine.shared.lockPage(channel: "search")
++                })
+             PageBar(page: page, maxPage: maxPage) { target in
+                 goPage(target, proxy: proxy)
+             }
+@@ -354,6 +360,8 @@
          let trimmed = v.trimmingCharacters(in: .whitespaces)
          if trimmed.isEmpty {
              loadTask?.cancel()
@@ -854,7 +974,7 @@ diff -ru orig/NOIR/SearchView.swift swiftnoir-main/NOIR/SearchView.swift
              searched = false
              loading = false
              videos = []
-@@ -378,6 +380,8 @@
+@@ -378,6 +386,8 @@
          } else if searched {
              // Back under the minimum: old results must not linger.
              loadTask?.cancel()
@@ -863,7 +983,7 @@ diff -ru orig/NOIR/SearchView.swift swiftnoir-main/NOIR/SearchView.swift
              searched = false
              loading = false
              videos = []
-@@ -387,6 +391,10 @@
+@@ -387,6 +397,10 @@
      private func clearField() {
          debounceTask?.cancel()
          loadTask?.cancel()
@@ -876,7 +996,7 @@ diff -ru orig/NOIR/SearchView.swift swiftnoir-main/NOIR/SearchView.swift
          loading = false
 diff -ru orig/scripts/logic_harness.swift swiftnoir-main/scripts/logic_harness.swift
 --- orig/scripts/logic_harness.swift	2026-12-24 12:44:54.055607779 +0000
-+++ swiftnoir-main/scripts/logic_harness.swift	2026-12-24 12:44:54.133644498 +0000
++++ swiftnoir-main/scripts/logic_harness.swift	2026-12-24 13:42:40.964324304 +0000
 @@ -23,6 +23,11 @@
      static func clear() async {}
  }
@@ -931,7 +1051,7 @@ diff -ru orig/scripts/logic_harness.swift swiftnoir-main/scripts/logic_harness.s
  eq("background fill is capped to one XS round to protect scroll/playback",
     SearchEngine.backgroundFillRounds(for: xsBudget), 1)
  eq("higher-memory devices retain three background fill rounds",
-@@ -796,6 +800,53 @@
+@@ -796,6 +800,60 @@
  check("aps doodstream only rejected",
        !ApsMirrorFilter.playableBody(#"{"hosting_provider":"doodstream"}"#))
  
@@ -964,6 +1084,13 @@ diff -ru orig/scripts/logic_harness.swift swiftnoir-main/scripts/logic_harness.s
 +    short.commit(page: 1, ranked: [exact], pageSize: 60)
 +    eq("F short page only appends", short.commit(page: 1, ranked: [late, exact], pageSize: 60)
 +        .map { $0.key }, [exact.key, late.key])
++    var live = PageLedger()
++    live.replaceLive(ranked: Array(noise.prefix(60)), pageSize: 60)
++    eq("J late best result reaches live page 1", live.replaceLive(
++        ranked: [late] + noise, pageSize: 60).first?.key, late.key)
++    live.isFrozen = true
++    eq("J locked page does not move", live.replaceLive(
++        ranked: [exact] + noise, pageSize: 60).first?.key, late.key)
 +    eq("G merge order ignores arrival order",
 +       SearchParser.rankBatch(noise, query: q).map { $0.key },
 +       SearchParser.rankBatch(noise.reversed(), query: q).map { $0.key })

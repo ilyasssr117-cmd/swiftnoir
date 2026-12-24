@@ -58,6 +58,9 @@ struct SearchView: View {
                     .scrollOffsetMarker()
                 }
                 .scrollDismissesKeyboard(.immediately)
+                .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in
+                    SearchEngine.shared.lockPage(channel: "search")
+                })
                 .noirScrollTracking(offset: $scrollOffset,
                                     minimized: $dockMinimized)
             }
@@ -115,6 +118,9 @@ struct SearchView: View {
         } else {
             VideoGrid(videos: videos, top: 8,
                       bottom: maxPage > 1 ? 4 : nil)
+                .simultaneousGesture(TapGesture().onEnded {
+                    SearchEngine.shared.lockPage(channel: "search")
+                })
             PageBar(page: page, maxPage: maxPage) { target in
                 goPage(target, proxy: proxy)
             }

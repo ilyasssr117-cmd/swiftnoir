@@ -829,6 +829,13 @@ do {
     short.commit(page: 1, ranked: [exact], pageSize: 60)
     eq("F short page only appends", short.commit(page: 1, ranked: [late, exact], pageSize: 60)
         .map { $0.key }, [exact.key, late.key])
+    var live = PageLedger()
+    live.replaceLive(ranked: Array(noise.prefix(60)), pageSize: 60)
+    eq("J late best result reaches live page 1", live.replaceLive(
+        ranked: [late] + noise, pageSize: 60).first?.key, late.key)
+    live.isFrozen = true
+    eq("J locked page does not move", live.replaceLive(
+        ranked: [exact] + noise, pageSize: 60).first?.key, late.key)
     eq("G merge order ignores arrival order",
        SearchParser.rankBatch(noise, query: q).map { $0.key },
        SearchParser.rankBatch(noise.reversed(), query: q).map { $0.key })

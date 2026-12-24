@@ -32,6 +32,18 @@ struct PageLedger {
     static let maxPages = 20
     private(set) var pages: [[VideoItem]] = []
 
+    /// Set once the reader has engaged or loading ended: no more re-ranking.
+    var isFrozen = false
+
+    /// While page 1 is the only page and not frozen, rebuild it from the
+    /// best cards so far. Displaced cards stay unseen, so they lead page 2.
+    @discardableResult
+    mutating func replaceLive(ranked: [VideoItem], pageSize: Int) -> [VideoItem] {
+        guard !isFrozen, pages.count <= 1, !ranked.isEmpty else { return items(1) }
+        pages = []
+        return commit(page: 1, ranked: ranked, pageSize: pageSize)
+    }
+
     var itemCount: Int { pages.reduce(0) { $0 + $1.count } }
 
     func items(_ page: Int) -> [VideoItem] {
@@ -1547,7 +1559,7 @@ final class SearchEngine: @unchecked Sendable {
     static let sourceRequestTimeout: TimeInterval = 3
     static let sourceQueueTimeout: TimeInterval = maxSearchDuration
     /// Once something is painted, stop blocking here; tasks keep running.
-    static let softSearchDeadline: TimeInterval = 8
+    static let softSearchDeadline: TimeInterval = 12
     static let sourceParseQueueTimeout: TimeInterval =
         NOIRResourceBudget.current.isLowMemory ? 14 : 3
     static let maxNativeRoundsPerAppPage = 3
@@ -1614,6 +1626,8 @@ final class SearchEngine: @unchecked Sendable {
     private var sourcePageCumulative: [String: [VideoItem]] = [:]
     private var cumulativeOrder: [String] = []
     private var gens: [String: Int] = [:]
+    private var engagedChannels: Set<String> = []
+    private var slowHosts: Set<String> = [] // at most one per source
     private var activeQueries: [String: String] = [:]
     private var sourceTasks: [String: ActiveSourceTask] = [:]
     private var lateSourceResults: [String: [SearchSourceCompletion]] = [:]
@@ -1646,6 +1660,22 @@ final class SearchEngine: @unchecked Sendable {
         lock.unlock()
         sourceWork.forEach { $0.cancel() }
         fillWork.forEach { $0.cancel() }
+    }
+
+    /// The reader scrolled or tapped: stop moving cards under their finger.
+    func lockPage(channel: String) {
+        lock.lock(); engagedChannels.insert(channel); lock.unlock()
+    }
+
+    private func isLive(_ channel: String, _ page: Int, _ ledger: PageLedger) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return channel == "search" && page == 1 && !ledger.isFrozen
+            && ledger.pages.count <= 1 && !engagedChannels.contains(channel)
+    }
+
+    private func hostTimeout(_ host: String) -> TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return slowHosts.contains(host) ? 6 : Self.sourceRequestTimeout
     }
 
     /// The field was cleared: stop this channel's network and parse work.
@@ -1816,6 +1846,9 @@ final class SearchEngine: @unchecked Sendable {
                 break
             }
         }
+        if case .retryableFailure = completion.outcome {
+            slowHosts.insert(completion.source.host) // retry gets longer
+        }
         let listeners = active.listeners
         lock.unlock()
 
@@ -1893,7 +1926,7 @@ final class SearchEngine: @unchecked Sendable {
             }
             defer { searchBodyGate.release() } // end of this iteration
             if Task.isCancelled || isStale(channel, gen) { return .cancelled }
-            let requestTimeout = min(Self.sourceRequestTimeout, remaining)
+            let requestTimeout = min(hostTimeout(s.host), remaining)
             let queueTimeout = min(Self.sourceQueueTimeout, remaining)
             let response = await Net.get(
                 url, referer: url, timeout: requestTimeout,
@@ -2137,24 +2170,27 @@ final class SearchEngine: @unchecked Sendable {
     }
 
     private func commitProgress(
-        _ pool: inout PoolEntry, query: String, page: Int,
+        _ pool: inout PoolEntry, query: String, channel: String, page: Int,
         additional: [VideoItem], onHasNext: ((Bool) -> Void)?,
         yield: ([VideoItem]) -> Void
     ) -> Bool {
         var preview = pool
         appendBounded(additional, to: &preview)
         let ranked = rankedPool(preview.rawItems, query: query)
-        let before = pool.ledger.items(page)
-        // Early waves show exact matches only, when any exist. Weaker cards
-        // fill the page when the blocking window ends.
-        var accept: (VideoItem) -> Bool = { _ in true }
-        if page == 1 && (!before.isEmpty
-            || ranked.contains { SearchParser.strongMatch($0, query: query) }) {
-            accept = { SearchParser.strongMatch($0, query: query) }
+        let before = pool.ledger.items(page).map { $0.key }
+        let pageItems: [VideoItem]
+        if isLive(channel, page, pool.ledger) {
+            // Cards already shown (e.g. from cache) compete too.
+            appendBounded(pool.ledger.items(1), to: &preview)
+            pageItems = pool.ledger.replaceLive(
+                ranked: rankedPool(preview.rawItems, query: query),
+                pageSize: Self.appPageSize)
+        } else {
+            if page == 1 { pool.ledger.isFrozen = true }
+            pageItems = pool.ledger.commit(
+                page: page, ranked: ranked, pageSize: Self.appPageSize)
         }
-        let pageItems = pool.ledger.commit(
-            page: page, ranked: ranked, pageSize: Self.appPageSize, accept: accept)
-        guard !pageItems.isEmpty, pageItems.count != before.count else { return false }
+        guard !pageItems.isEmpty, pageItems.map({ $0.key }) != before else { return false }
         onHasNext?(!pool.hasMoreHosts.isEmpty || !pool.ledger.unseen(ranked).isEmpty)
         rememberPool("search-pool-v8|\(query.lowercased())", pool)
         yield(pageItems)
@@ -2304,6 +2340,7 @@ final class SearchEngine: @unchecked Sendable {
         if activeQueries[channel] != normalized {
             gens[channel] = (gens[channel] ?? 0) + 1
             activeQueries[channel] = normalized
+            engagedChannels.remove(channel)
         }
         let gen = gens[channel] ?? 1
         lock.unlock()
@@ -2373,7 +2410,7 @@ final class SearchEngine: @unchecked Sendable {
                     guard !self.isStale(channel, gen) else { return }
                     let incoming = partial.flatMap(\.items)
                     if self.commitProgress(
-                        &poolState, query: q, page: page,
+                        &poolState, query: q, channel: channel, page: page,
                         additional: incoming, onHasNext: onHasNext, yield: yield) {
                         shownCached = true
                     }
@@ -2393,6 +2430,33 @@ final class SearchEngine: @unchecked Sendable {
 
         var ranked = rankedPool(poolState.rawItems, query: q)
         var nativeRounds = 1
+
+        // Give timed-out sites one longer try while page 1 can still change.
+        if isLive(channel, page, poolState.ledger),
+           Date().timeIntervalSince(searchStartedAt) < Self.softSearchDeadline {
+            let retries = pendingRequests(from: poolState).filter {
+                $0.page == 1
+                    && (poolState.sourceProgress[$0.source.host]?.retriesOnCurrentPage ?? 0) > 0
+            }
+            let round = await fetchRound(
+                query: q, poolKey: poolKey, channel: channel, gen: gen,
+                requests: retries,
+                cancelAfter: max(0.05, Self.softSearchDeadline
+                    - Date().timeIntervalSince(searchStartedAt)),
+                onPartial: { partial in
+                    guard !self.isStale(channel, gen) else { return }
+                    if self.commitProgress(
+                        &poolState, query: q, channel: channel, page: page,
+                        additional: partial.flatMap(\.items),
+                        onHasNext: onHasNext, yield: yield) {
+                        shownCached = true
+                    }
+                })
+            if isStale(channel, gen) { return }
+            for completion in round { apply(completion, to: &poolState) }
+            rememberPool(poolKey, poolState)
+            ranked = rankedPool(poolState.rawItems, query: q)
+        }
 
         // These limits govern only how long this UI turn blocks. Any source
         // request not completed by the deadline remains alive in the task
@@ -2420,7 +2484,7 @@ final class SearchEngine: @unchecked Sendable {
                     guard !self.isStale(channel, gen) else { return }
                     let incoming = partial.flatMap(\.items)
                     if self.commitProgress(
-                        &poolState, query: q, page: page,
+                        &poolState, query: q, channel: channel, page: page,
                         additional: incoming, onHasNext: onHasNext, yield: yield) {
                         shownCached = true
                     }
@@ -2439,8 +2503,11 @@ final class SearchEngine: @unchecked Sendable {
         }
 
         if isStale(channel, gen) { return }
-        let pageItems = poolState.ledger.commit(
-            page: page, ranked: ranked, pageSize: Self.appPageSize)
+        let pageItems = isLive(channel, page, poolState.ledger)
+            ? poolState.ledger.replaceLive(ranked: ranked, pageSize: Self.appPageSize)
+            : poolState.ledger.commit(
+                page: page, ranked: ranked, pageSize: Self.appPageSize)
+        if page == 1 { poolState.ledger.isFrozen = true }
         rememberPool(poolKey, poolState)
 
         onHasNext?(poolState.ledger.pages.count > page
