@@ -46,10 +46,15 @@ final class HTMLElement {
     }
     func descendants(_ tag: String) -> [HTMLElement] {
         var out: [HTMLElement] = []
-        for c in children {
-            if case .element(let e) = c {
-                if e.tag == tag { out.append(e) }
-                out += e.descendants(tag)
+        var pending: [HTMLElement] = []
+        for child in children.reversed() {
+            if case .element(let element) = child { pending.append(element) }
+        }
+        while let element = pending.popLast() {
+            if Task.isCancelled { return [] }
+            if element.tag == tag { out.append(element) }
+            for child in element.children.reversed() {
+                if case .element(let nested) = child { pending.append(nested) }
             }
         }
         return out
@@ -65,6 +70,7 @@ private let voidTags: Set<String> = [
     "area", "base", "br", "col", "embed", "hr", "img", "input",
     "link", "meta", "param", "source", "track", "wbr",
 ]
+private let maxHTMLDOMNodes = 40_000
 
 /// Named entities: the full HTML4 Latin-1 set (U+00A0...U+00FF, in
 /// codepoint order) plus the HTML4 punctuation/symbol set titles
@@ -201,11 +207,14 @@ func parseHTML(_ html: String) -> HTMLElement {
     let ns = html as NSString
     var i = 0
     let n = ns.length
+    var nodeCount = 1
     func appendText(_ raw: String) {
-        if raw.isEmpty { return }
+        guard !raw.isEmpty, nodeCount < maxHTMLDOMNodes,
+              !Task.isCancelled else { return }
         stack.last?.children.append(.text(decodeHTMLEntities(raw)))
+        nodeCount += 1
     }
-    while i < n {
+    while i < n && nodeCount < maxHTMLDOMNodes && !Task.isCancelled {
         let lt = ns.range(of: "<", range: NSRange(location: i, length: n - i))
         if lt.location == NSNotFound {
             appendText(ns.substring(from: i))
@@ -287,23 +296,20 @@ func parseHTML(_ html: String) -> HTMLElement {
             if k.isEmpty || attrs[k] != nil { continue }
             attrs[k] = decodeHTMLEntities(m[2] ?? m[3] ?? m[4] ?? "")
         }
+        guard nodeCount < maxHTMLDOMNodes else { break }
         let el = HTMLElement(tag: tag, attrs: attrs)
         el.parent = stack.last
         stack.last?.children.append(.element(el))
+        nodeCount += 1
         if voidTags.contains(tag) || selfClosing { continue }
         if tag == "script" || tag == "style" {
-            // Raw text until the close tag.
+            // Skip executable/style payloads; card extraction uses page markup.
             let close = ns.range(of: "</\(tag)",
                                  options: .caseInsensitive,
                                  range: NSRange(location: i, length: n - i))
-            let end = close.location == NSNotFound ? n : close.location
-            if end > i {
-                el.children.append(.text(ns.substring(
-                    with: NSRange(location: i, length: end - i))))
-            }
             if close.location == NSNotFound { i = n } else {
-                let gt2 = ns.range(of: ">", range: NSRange(location: end,
-                                                           length: n - end))
+                let gt2 = ns.range(of: ">", range: NSRange(location: close.location,
+                                                           length: n - close.location))
                 i = gt2.location == NSNotFound ? n : gt2.location + 1
             }
             continue
@@ -863,9 +869,11 @@ enum SearchParser {
                                       allowNoTermEvidence: allowNoTermEvidence)
         }
         let doc = parseHTML(body)
+        if Task.isCancelled { return [] }
         var out: [VideoItem] = []
         var seen = Set<String>()
         for a in doc.descendants("a") {
+            if Task.isCancelled { return [] }
             guard let href = a.attrs["href"], !href.isEmpty,
                   !href.hasPrefix("#"), !href.hasPrefix("javascript")
             else { continue }
@@ -1407,7 +1415,7 @@ final class SearchEngine: @unchecked Sendable {
     }
     static let firstPaintDeadline: TimeInterval =
         firstPaintDeadline(for: NOIRResourceBudget.current)
-    static let pageOneExpansionRounds = 1
+    static let pageOneExpansionRounds = NOIRResourceBudget.current.isLowMemory ? 0 : 1
     static let maxRawPoolItems = NOIRResourceBudget.current.maxSearchRawItems
     static let maxSourcePageItems = NOIRResourceBudget.current.maxSourcePageItems
     static let maxSearchDuration: TimeInterval = 12
@@ -1417,9 +1425,10 @@ final class SearchEngine: @unchecked Sendable {
     /// Bounded low-priority rounds preserve late source results without the
     /// previous unbounded native-page crawler.
     static func backgroundFillRounds(for budget: NOIRResourceBudget) -> Int {
-        // On iPhone XS keep post-paint source work to one bounded round;
-        // subsequent app-page requests open a fresh retry window.
-        budget.isLowMemory ? 1 : 3
+        // On 4 GB devices, do not launch speculative native-page work after
+        // the first-page source sweep. Explicit app-page requests can fetch
+        // the next page when the user asks for it.
+        budget.isLowMemory ? 0 : 3
     }
     static let maxBackgroundFillRounds =
         backgroundFillRounds(for: NOIRResourceBudget.current)
@@ -1484,8 +1493,30 @@ final class SearchEngine: @unchecked Sendable {
 
     private init() {}
 
-    private func isStale(_ channel: String, _ gen: Int) -> Bool {
-        lock.lock(); defer { lock.unlock() }
+    /// iOS memory warnings stop non-visible search work and discard temporary
+    /// native-page state while keeping already displayed/cached app pages.
+    func handleMemoryWarning() {
+        let sourceWork: [Task<SearchSourceOutcome, Never>]
+        let fillWork: [Task<Void, Never>]
+        lock.lock()
+        for channel in Array(gens.keys) {
+            gens[channel, default: 0] += 1
+        }
+        sourceWork = sourceTasks.values.map(\.task)
+        fillWork = backgroundFillTasks.values.map(\.task)
+        backgroundFillTasks.removeAll()
+        lateSourceResults.removeAll()
+        lateSourceItemCounts.removeAll()
+        pools.removeAll()
+        poolOrder.removeAll()
+        sourcePageCumulative.removeAll()
+        cumulativeOrder.removeAll()
+        lock.unlock()
+        sourceWork.forEach { $0.cancel() }
+        fillWork.forEach { $0.cancel() }
+    }
+
+    private func isStale(_ channel: String, _ gen: Int) -> Bool {        lock.lock(); defer { lock.unlock() }
         return gens[channel] != gen
     }
 
@@ -1757,14 +1788,26 @@ final class SearchEngine: @unchecked Sendable {
                 sawRequestFailure = true
                 continue
             }
+            AppDiagnostics.shared.record("Search HTML parse started", details: [
+                "bodyBytes": "\(response.body.utf8.count)",
+                "page": "\(page)"
+            ])
             let parseTask = Task.detached(priority: .utility) {
                 SearchParser.parse(
                     body: response.body, pageUrl: finalURL, query: query,
                     fallbackRule: s.fallbackRule,
                     allowNoTermEvidence: true)
             }
-            let parsed = await parseTask.value
+            let parsed = await withTaskCancellationHandler {
+                await parseTask.value
+            } onCancel: {
+                parseTask.cancel()
+            }
             searchHTMLParseGate.release()
+            AppDiagnostics.shared.record("Search HTML parse finished", details: [
+                "results": "\(parsed.count)",
+                "page": "\(page)"
+            ])
             if Task.isCancelled || isStale(channel, gen) { return .cancelled }
 
             let confirmedPageItems = SearchParser.confirmedQueryPageItems(
@@ -1964,6 +2007,7 @@ final class SearchEngine: @unchecked Sendable {
     private func startBackgroundFill(poolKey: String, query: String,
                                      channel: String, gen: Int,
                                      initial: PoolEntry) {
+        guard Self.maxBackgroundFillRounds > 0 else { return }
         lock.lock()
         if let active = backgroundFillTasks[poolKey],
            active.channel == channel, active.generation == gen {

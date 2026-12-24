@@ -398,7 +398,7 @@ struct NOIRResourceBudget: Equatable {
             isLowMemory: low,
             maxConcurrentPageRequests: low ? 10 : 12,
             maxConcurrentImageRequests: low ? 2 : 5,
-            maxConcurrentSearchParses: low ? 2 : 4,
+            maxConcurrentSearchParses: low ? 1 : 4,
             maxConcurrentMirrorChecks: low ? 3 : 5,
             maxPageBodyBytes: low ? 1024 * 1024 : 1500 * 1024,
             maxImageBytes: 8 * 1024 * 1024,
