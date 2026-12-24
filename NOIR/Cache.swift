@@ -378,8 +378,8 @@ final class ImageCache: @unchecked Sendable {
                 }
                 cache(image, key: key)
                 AppDiagnostics.shared.record("Thumbnail loaded", details: [
-                    "bytes": "\\(data.count)",
-                    "pixelLimit": "\\(targetMaxPixel)"
+                    "bytes": "\(data.count)",
+                    "pixelLimit": "\(targetMaxPixel)"
                 ])
                 return image
             }
