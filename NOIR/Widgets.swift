@@ -88,22 +88,29 @@ struct VideoThumb: View {
     @Environment(\.noirTabActive) private var tabActive
 
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [Color(hex: 0x0A0A0B), Color(hex: 0x14070A)],
-                startPoint: .topLeading, endPoint: .bottomTrailing)
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .opacity(finalImageOpacity)
-                    .transition(.opacity)
+        GeometryReader { geometry in
+            ZStack {
+                LinearGradient(
+                    colors: [Color(hex: 0x0A0A0B), Color(hex: 0x14070A)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing)
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geometry.size.width,
+                               height: geometry.size.height)
+                        .clipped()
+                        .opacity(finalImageOpacity)
+                        .transition(.opacity)
+                }
+                if image == nil {
+                    Image(systemName: failed ? "photo" : "play.rectangle.fill")
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundColor(N.red.opacity(failed ? 0.30 : 0.20))
+                }
             }
-            if image == nil {
-                Image(systemName: failed ? "photo" : "play.rectangle.fill")
-                    .font(.system(size: 24, weight: .medium))
-                    .foregroundColor(N.red.opacity(failed ? 0.30 : 0.20))
-            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .clipShape(RoundedRectangle(cornerRadius: N.rCard, style: .continuous))
         }
         .clipped()
         .onDisappear {
@@ -283,7 +290,7 @@ struct VideoCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 ZStack(alignment: .bottomTrailing) {
                     VideoThumb(video: video, targetMaxPixel: targetMaxPixel)
-                        .aspectRatio(16 / 9, contentMode: .fit)
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
                     DurationBadge(text: video.durationText)
                         .padding(6)
                     if store.progressOf(video) > 0 {
@@ -410,7 +417,7 @@ struct VideoRow: View {
         HStack(alignment: .top, spacing: 12) {
             ZStack(alignment: .bottomTrailing) {
                 VideoThumb(video: video, targetMaxPixel: 384)
-                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 DurationBadge(text: video.durationText)
                     .padding(5)
             }
@@ -502,7 +509,7 @@ struct SkeletonGrid: View {
                 VStack(alignment: .leading, spacing: 0) {
                     RoundedRectangle(cornerRadius: N.rCard, style: .continuous)
                         .fill(placeholderGradient)
-                        .aspectRatio(16 / 9, contentMode: .fit)
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
                     Spacer().frame(height: 10)
                     bar(0.92)
                     Spacer().frame(height: 7)
