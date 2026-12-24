@@ -76,14 +76,11 @@ struct Wordmark: View {
     }
 }
 
-/// Low-memory thumbnail cell: stable matte placeholder, two-stage ImageIO
-/// preview/final image, and a short native crossfade.
+/// Thumbnail cell with a stable matte placeholder and a native crossfade.
 struct VideoThumb: View {
     var video: VideoItem
     var targetMaxPixel: Int = 480
     @State private var image: UIImage?
-    @State private var preview: UIImage?
-    @State private var imageIsFinal = false
     @State private var finalImageOpacity = 0.0
     @State private var loadID = UUID()
     @State private var failed = false
@@ -95,13 +92,6 @@ struct VideoThumb: View {
             LinearGradient(
                 colors: [Color(hex: 0x0A0A0B), Color(hex: 0x14070A)],
                 startPoint: .topLeading, endPoint: .bottomTrailing)
-            if let preview {
-                Image(uiImage: preview)
-                    .resizable()
-                    .scaledToFill()
-                    .opacity(image == nil ? 1 : 0)
-                    .transition(.opacity)
-            }
             if let image {
                 Image(uiImage: image)
                     .resizable()
@@ -109,7 +99,7 @@ struct VideoThumb: View {
                     .opacity(finalImageOpacity)
                     .transition(.opacity)
             }
-            if image == nil && preview == nil {
+            if image == nil {
                 Image(systemName: failed ? "photo" : "play.rectangle.fill")
                     .font(.system(size: 24, weight: .medium))
                     .foregroundColor(N.red.opacity(failed ? 0.30 : 0.20))
@@ -118,11 +108,9 @@ struct VideoThumb: View {
         .clipped()
         .onDisappear {
             // Cancelling the task releases the shared request subscription;
-            // clearing both images avoids retaining decoded RAM off-screen.
+            // clearing the decoded image avoids retaining RAM off-screen.
             loadID = UUID()
             image = nil
-            preview = nil
-            imageIsFinal = false
             finalImageOpacity = 0
         }
         .task(id: "\(video.thumb)|\(targetMaxPixel)|\(tabActive)") {
@@ -130,41 +118,24 @@ struct VideoThumb: View {
             let requestID = UUID()
             loadID = requestID
             image = nil
-            preview = nil
-            imageIsFinal = false
             finalImageOpacity = 0
             failed = false
 
             let referer = video.referer.isEmpty ? video.url : video.referer
             let loaded = await ImageCache.shared.image(
                 url: video.thumb, referer: referer,
-                targetMaxPixel: targetMaxPixel,
-                onPreview: { incoming in
-                    guard self.loadID == requestID,
-                          !self.imageIsFinal else { return }
-                    if self.reduceMotion {
-                        self.preview = incoming
-                    } else {
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            self.preview = incoming
-                        }
-                    }
-                })
+                targetMaxPixel: targetMaxPixel)
 
             guard !Task.isCancelled, loadID == requestID else { return }
             if let loaded {
-                imageIsFinal = true
                 if reduceMotion {
                     image = loaded
                     finalImageOpacity = 1
-                    preview = nil
                 } else {
                     withAnimation(.easeOut(duration: 0.22)) {
                         image = loaded
                         finalImageOpacity = 1
                     }
-                    try? await Task.sleep(nanoseconds: 240_000_000)
-                    if loadID == requestID { preview = nil }
                 }
             } else {
                 failed = true
