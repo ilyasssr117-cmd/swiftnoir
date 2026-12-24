@@ -397,16 +397,16 @@ struct NOIRResourceBudget: Equatable {
         return NOIRResourceBudget(
             isLowMemory: low,
             maxConcurrentPageRequests: low ? 10 : 12,
-            maxConcurrentImageRequests: low ? 4 : 5,
+            maxConcurrentImageRequests: low ? 2 : 5,
             maxConcurrentSearchParses: low ? 2 : 4,
             maxConcurrentMirrorChecks: low ? 3 : 5,
             maxPageBodyBytes: low ? 1024 * 1024 : 1500 * 1024,
             maxImageBytes: 8 * 1024 * 1024,
-            thumbnailMemoryBytes: low ? 24 * 1024 * 1024 : 40 * 1024 * 1024,
+            thumbnailMemoryBytes: low ? 12 * 1024 * 1024 : 40 * 1024 * 1024,
             thumbnailDiskBytes: low ? 80 * 1024 * 1024 : 112 * 1024 * 1024,
             thumbnailDiskFiles: low ? 120 : 160,
             thumbnailPrefetchCount: low ? 0 : 2,
-            thumbnailMaxPixel: low ? 480 : 720,
+            thumbnailMaxPixel: low ? 360 : 720,
             maxSearchRawItems: low ? 600 : 1000,
             maxSearchPoolItems: low ? 480 : 800,
             maxSourcePageItems: low ? 48 : 64,
@@ -422,7 +422,6 @@ struct NOIRResourceBudget: Equatable {
 
 let kMaxConcurrentPageRequests = NOIRResourceBudget.current.maxConcurrentPageRequests
 let kMaxConcurrentImageRequests = NOIRResourceBudget.current.maxConcurrentImageRequests
-let kMaxThumbnailProgressUpdates = 2
 private let pageGate = AsyncGate(kMaxConcurrentPageRequests)
 
 /// Thumbnail traffic has its own conservative budget and cannot starve search.
@@ -459,14 +458,10 @@ private final class FetchDelegate: NSObject, URLSessionDataDelegate,
     private var finished = false
     private var continuation: CheckedContinuation<RawResponse?, Never>?
     private var dataTask: URLSessionDataTask?
-    private var nextProgressBytes = 32 * 1024
-    private var progressEmissions = 0
-    private let onProgress: (@Sendable (Data) -> Void)?
     private let lock = NSLock()
 
-    init(cap: Int, onProgress: (@Sendable (Data) -> Void)? = nil) {
+    init(cap: Int) {
         self.cap = cap
-        self.onProgress = onProgress
     }
 
     func run(session: URLSession, request: URLRequest) async -> RawResponse? {
@@ -525,21 +520,10 @@ private final class FetchDelegate: NSObject, URLSessionDataDelegate,
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive chunk: Data) {
-        var preview: Data?
         var cappedResponse: RawResponse?
         lock.lock()
         if data.count < cap {
             data.append(chunk.prefix(cap - data.count))
-        }
-        // At most two progressive snapshots: one early preview and one
-        // refinement. The previous adaptive callback decoded the same poster
-        // many times and competed with SwiftUI scrolling on 4 GB devices.
-        if self.onProgress != nil
-            && progressEmissions < kMaxThumbnailProgressUpdates
-            && data.count >= nextProgressBytes {
-            preview = Data(data.prefix(min(data.count, 512 * 1024)))
-            progressEmissions += 1
-            nextProgressBytes = 256 * 1024
         }
         if data.count >= cap {
             // get() accepts a capped prefix; getBytes() rejects oversize.
@@ -549,7 +533,6 @@ private final class FetchDelegate: NSObject, URLSessionDataDelegate,
                                           oversize: oversize)
         }
         lock.unlock()
-        if let preview { onProgress?(preview) }
         if let cappedResponse {
             dataTask.cancel()
             finish(cappedResponse)
@@ -580,12 +563,11 @@ private func makeSession(delegate: FetchDelegate) -> URLSession {
 /// idle-data timeout on Apple platforms, so a server that trickles bytes can
 /// otherwise keep a search request alive far beyond the requested budget.
 private func rawFetch(_ request: URLRequest, cap: Int,
-                      timeout: TimeInterval? = nil,
-                      onProgress: (@Sendable (Data) -> Void)? = nil) async -> RawResponse? {
+                      timeout: TimeInterval? = nil) async -> RawResponse? {
     let budget = timeout ?? request.timeoutInterval
     guard budget.isFinite, budget > 0 else { return nil }
 
-    let delegate = FetchDelegate(cap: cap, onProgress: onProgress)
+    let delegate = FetchDelegate(cap: cap)
     let session = makeSession(delegate: delegate)
     let fetchTask = Task {
         await delegate.run(session: session, request: request)
@@ -723,20 +705,17 @@ enum Net {
     /// which is exactly netHeaders below.
     static func getImageBytes(
         _ url: String, referer: String = "", timeout: TimeInterval = 5,
-        maxBytes: Int = 8 * 1024 * 1024,
-        onProgress: (@Sendable (Data) -> Void)? = nil
+        maxBytes: Int = 8 * 1024 * 1024
     ) async -> Data? {
         await getBytes(url, referer: referer, timeout: timeout,
-                       maxBytes: maxBytes, gate: imageGate,
-                       onProgress: onProgress)
+                       maxBytes: maxBytes, gate: imageGate)
     }
 
     private static func getBytes(_ url: String, referer: String,
                                  timeout: TimeInterval,
                                  extraHeaders: [String: String] = [:],
                                  maxBytes: Int,
-                                 gate: AsyncGate,
-                                 onProgress: (@Sendable (Data) -> Void)? = nil) async -> Data? {
+                                 gate: AsyncGate) async -> Data? {
         let startedAt = Date()
         guard await gate.acquire(timeout: timeout) else { return nil }
         defer { gate.release() }
@@ -751,7 +730,7 @@ enum Net {
         for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
         // cap+1 so an exactly-maxBytes body is not flagged oversize
         // (Dart fails only when length > maxBytes).
-        guard let r = await rawFetch(req, cap: maxBytes + 1, timeout: remaining, onProgress: onProgress) else {
+        guard let r = await rawFetch(req, cap: maxBytes + 1, timeout: remaining) else {
             Diag.note("net.get", URLError(.unknown))
             return nil
         }
