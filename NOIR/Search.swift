@@ -1418,9 +1418,15 @@ final class SearchEngine: @unchecked Sendable {
     static let pageOneExpansionRounds = NOIRResourceBudget.current.isLowMemory ? 0 : 1
     static let maxRawPoolItems = NOIRResourceBudget.current.maxSearchRawItems
     static let maxSourcePageItems = NOIRResourceBudget.current.maxSourcePageItems
-    static let maxSearchDuration: TimeInterval = 12
+    // On 4 GB devices, HTML parsing is serialized to protect memory.
+    // Give that single parser enough queue time to visit the full source sweep;
+    // otherwise later sources time out before they are ever parsed.
+    static let maxSearchDuration: TimeInterval =
+        NOIRResourceBudget.current.isLowMemory ? 20 : 12
     static let sourceRequestTimeout: TimeInterval = 3
     static let sourceQueueTimeout: TimeInterval = 3
+    static let sourceParseQueueTimeout: TimeInterval =
+        NOIRResourceBudget.current.isLowMemory ? 14 : 3
     static let maxNativeRoundsPerAppPage = 3
     /// Bounded low-priority rounds preserve late source results without the
     /// previous unbounded native-page crawler.
@@ -1740,7 +1746,8 @@ final class SearchEngine: @unchecked Sendable {
                               gen: Int, page: Int) async -> SearchSourceOutcome {
         // One bounded budget per source/page, including queue time and URL
         // alternatives. A nil response is retryable, never a genuine empty page.
-        let sourceBudget = Self.sourceRequestTimeout + Self.sourceQueueTimeout
+        let sourceBudget = Self.sourceRequestTimeout
+            + Self.sourceQueueTimeout + Self.sourceParseQueueTimeout
         let sourceDeadline = Date().addingTimeInterval(sourceBudget)
         var receivedHTTPResponse = false
         var sawHomepageFallback = false
@@ -1786,6 +1793,9 @@ final class SearchEngine: @unchecked Sendable {
             // itself contains at least one card with a query-term signal.
             let parseWait = max(0.05, sourceDeadline.timeIntervalSinceNow)
             guard await searchHTMLParseGate.acquire(timeout: parseWait) else {
+                AppDiagnostics.shared.record("Search HTML parse queue timed out", details: [
+                    "page": "\(page)"
+                ])
                 sawRequestFailure = true
                 continue
             }
