@@ -11,6 +11,7 @@ struct SettingsView: View {
     @State private var cacheSize: Int?
     @State private var picker: PickerKind?
     @State private var confirm: ConfirmKind?
+    @State private var showDiagnostics = false
 
     @ObservedObject private var store = Store.shared
     @Environment(\.colorScheme) private var colorScheme
@@ -132,6 +133,16 @@ struct SettingsView: View {
                             confirm = .favorites
                         }
                     }
+                    group("Diagnostics") {
+                        row(icon: "waveform.path.ecg",
+                            title: "Diagnostics",
+                            subtitle: "Unexpected exits and performance",
+                            onTap: { showDiagnostics = true }) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(N.faint)
+                        }
+                    }
                     Spacer().frame(height: 4)
                     Wordmark(mark: 28)
                     Spacer().frame(height: 6)
@@ -160,6 +171,9 @@ struct SettingsView: View {
             if active && cacheSize == nil {
                 Task { cacheSize = await cacheSizeBytes() }
             }
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            DiagnosticsView()
         }
         .confirmationDialog(confirmTitle, isPresented: Binding(
             get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
