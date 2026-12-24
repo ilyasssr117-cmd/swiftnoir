@@ -258,6 +258,9 @@ struct SearchView: View {
     private func search(_ raw: String, page targetPage: Int = 1) {
         let q = raw.trimmingCharacters(in: .whitespaces)
         if q.count < Self.minLength { return }
+        AppDiagnostics.shared.record("Search started", details: [
+            "page": "\(targetPage)"
+        ])
         if targetPage == 1 { store.addSearch(q) }
         if q != query {
             pageCache = [:]
@@ -292,8 +295,15 @@ struct SearchView: View {
                 }
             })
         loadTask = Task { @MainActor in
+            var finalResultCount = 0
             for await list in stream {
-                if Task.isCancelled { return }
+                if Task.isCancelled {
+                    AppDiagnostics.shared.record("Search cancelled", details: [
+                        "page": "\(targetPage)"
+                    ])
+                    return
+                }
+                finalResultCount = list.count
                 if list.map(\.key) != videos.map(\.key) {
                     withAnimation(.easeOut(duration: 0.18)) {
                         videos = list
@@ -305,6 +315,10 @@ struct SearchView: View {
             if !Task.isCancelled {
                 donePages.insert(targetPage)
                 loading = false
+                AppDiagnostics.shared.record("Search completed", details: [
+                    "page": "\(targetPage)",
+                    "results": "\(finalResultCount)"
+                ])
             }
         }
     }

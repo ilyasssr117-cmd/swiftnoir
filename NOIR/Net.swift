@@ -28,20 +28,62 @@ enum Diag {
         _log.append("\(stage) \(kind)\(status.map { " http=\($0)" } ?? "")")
         if _log.count > 100 { _log.removeFirst() }
         lock.unlock()
+        AppDiagnostics.shared.record("Network error", details: [
+            "stage": String(stage.prefix(40)),
+            "errorType": kind,
+            "httpStatus": status.map(String.init) ?? "none"
+        ])
     }
     static func clearForTest() { lock.lock(); _log = []; lock.unlock() }
 }
 
-/// Instrumentation: how many real network requests left the app, by kind.
+/// Instrumentation: request totals and currently active network operations.
 enum NetStats {
     private static let lock = NSLock()
     private static var _pageGets = 0
     private static var _probes = 0
+    private static var _activePageGets = 0
+    private static var _activeProbes = 0
+
     static var pageGets: Int { lock.lock(); defer { lock.unlock() }; return _pageGets }
     static var probes: Int { lock.lock(); defer { lock.unlock() }; return _probes }
-    static func incPageGets() { lock.lock(); _pageGets += 1; lock.unlock() }
-    static func incProbes() { lock.lock(); _probes += 1; lock.unlock() }
-    static func reset() { lock.lock(); _pageGets = 0; _probes = 0; lock.unlock() }
+    static var activePageGets: Int { lock.lock(); defer { lock.unlock() }; return _activePageGets }
+    static var activeProbes: Int { lock.lock(); defer { lock.unlock() }; return _activeProbes }
+
+    static func beginPageGet() {
+        lock.lock()
+        _pageGets += 1
+        _activePageGets += 1
+        lock.unlock()
+    }
+    static func endPageGet() {
+        lock.lock()
+        _activePageGets = max(0, _activePageGets - 1)
+        lock.unlock()
+    }
+    static func beginProbe() {
+        lock.lock()
+        _probes += 1
+        _activeProbes += 1
+        lock.unlock()
+    }
+    static func endProbe() {
+        lock.lock()
+        _activeProbes = max(0, _activeProbes - 1)
+        lock.unlock()
+    }
+
+    // Compatibility hooks for the existing logic harness.
+    static func incPageGets() { beginPageGet(); endPageGet() }
+    static func incProbes() { beginProbe(); endProbe() }
+    static func reset() {
+        lock.lock()
+        _pageGets = 0
+        _probes = 0
+        _activePageGets = 0
+        _activeProbes = 0
+        lock.unlock()
+    }
 }
 
 // MARK: - Scoped cookie jar (RFC 6265 subset, as in Dart)
@@ -611,7 +653,8 @@ enum Net {
         let remaining = queueTimeout == nil
             ? timeout - Date().timeIntervalSince(startedAt) : timeout
         guard remaining > 0.05, let u = URL(string: url) else { return nil }
-        NetStats.incPageGets()
+        NetStats.beginPageGet()
+        defer { NetStats.endPageGet() }
         var req = URLRequest(url: u)
         req.timeoutInterval = remaining
         var h = netHeaders(referer.isEmpty ? url : referer, forUrl: url,
@@ -642,7 +685,8 @@ enum Net {
         guard !Task.isCancelled, remaining > 0.05, let u = URL(string: url),
               let payload = try? JSONSerialization.data(withJSONObject: body)
         else { return nil }
-        NetStats.incPageGets()
+        NetStats.beginPageGet()
+        defer { NetStats.endPageGet() }
         var req = URLRequest(url: u)
         req.httpMethod = "POST"
         req.httpBody = payload
@@ -698,7 +742,8 @@ enum Net {
         defer { gate.release() }
         let remaining = timeout - Date().timeIntervalSince(startedAt)
         guard !Task.isCancelled, remaining > 0.05, let u = URL(string: url) else { return nil }
-        NetStats.incPageGets()
+        NetStats.beginPageGet()
+        defer { NetStats.endPageGet() }
         var req = URLRequest(url: u)
         req.timeoutInterval = remaining
         var h = netHeaders(referer.isEmpty ? url : referer, forUrl: url)
@@ -784,7 +829,8 @@ enum Net {
     }
 
     private static func probeOnce(_ url: String, _ referer: String) async -> ProbeResult {
-        NetStats.incProbes()
+        NetStats.beginProbe()
+        defer { NetStats.endProbe() }
         guard let u = URL(string: url) else { return (false, "", 0, []) }
         var req = URLRequest(url: u)
         req.timeoutInterval = 3

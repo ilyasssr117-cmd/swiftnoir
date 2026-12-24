@@ -267,6 +267,7 @@ final class ImageCache: @unchecked Sendable {
         let pixel = boundedPixel(targetMaxPixel)
         let key = cacheKey(url, maxPixel: pixel)
         if let hit = memory.object(forKey: key as NSString) {
+            AppDiagnostics.shared.record("Thumbnail memory cache hit")
             if let onPreview {
                 Task { @MainActor in onPreview(hit) }
             }
@@ -339,10 +340,12 @@ final class ImageCache: @unchecked Sendable {
            Date().timeIntervalSince(modified) < stalePeriod,
            let data = try? Data(contentsOf: f, options: .mappedIfSafe),
            let image = downsample(data, maxPixel: targetMaxPixel) {
+            AppDiagnostics.shared.record("Thumbnail disk cache hit")
             cache(image, key: key)
             return image
         }
 
+        AppDiagnostics.shared.record("Thumbnail download started")
         // One bounded retry for transient CDN/Referer failures. Each attempt
         // emits at most two small previews; the final poster is decoded once
         // at the cell's physical-pixel size.
@@ -374,12 +377,17 @@ final class ImageCache: @unchecked Sendable {
                     pruneDiskIfNeeded()
                 }
                 cache(image, key: key)
+                AppDiagnostics.shared.record("Thumbnail loaded", details: [
+                    "bytes": "\(data.count)",
+                    "pixelLimit": "\(targetMaxPixel)"
+                ])
                 return image
             }
             if attempt == 0 {
                 try? await Task.sleep(nanoseconds: 180_000_000)
             }
         }
+        AppDiagnostics.shared.record("Thumbnail failed")
         return nil
     }
 

@@ -175,6 +175,7 @@ final class PlayerModel: ObservableObject {
         tornDown = false
         // Deferred like Dart: addHistory notifies listeners.
         Task { @MainActor in Store.shared.addHistory(self.video) }
+        AppDiagnostics.shared.record("Playback opened")
         watchdog?.cancel()
         watchdog = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -233,8 +234,13 @@ final class PlayerModel: ObservableObject {
 
     private func resolveFresh() async {
         let gen = generation
+        AppDiagnostics.shared.record("Stream resolution started")
         let res = await Streams.resolve(pageUrl: video.url, expectedSeconds: video.seconds)
         if tornDown || gen != generation { return }
+        AppDiagnostics.shared.record("Stream resolution completed", details: [
+            "candidates": "\(res.candidates.count)",
+            "hasEmbed": res.embed == nil ? "no" : "yes"
+        ])
         candidates = res.candidates
         embed = res.embed
         if candidates.isEmpty {
@@ -272,6 +278,9 @@ final class PlayerModel: ObservableObject {
     /// playing one resumes even with autoplay off.
     func play(_ i: Int, resumeAt: Double? = nil, playAfter: Bool? = nil) async {
         if busy || i < 0 || i >= candidates.count { return }
+        AppDiagnostics.shared.record("Playback candidate started", details: [
+            "candidateIndex": "\(i)"
+        ])
         // Exactly one player per candidate: re-entering for the
         // candidate already loaded must not re-request the stream.
         if player != nil && idx == i && ready { return }
@@ -391,6 +400,9 @@ final class PlayerModel: ObservableObject {
     func markFirstFrame() {
         guard timeToFirstFrame == nil else { return }
         timeToFirstFrame = max(0, Date().timeIntervalSince(startupBeganAt))
+        AppDiagnostics.shared.record("Playback first frame", details: [
+            "startupMilliseconds": "\(Int((timeToFirstFrame ?? 0) * 1000))"
+        ])
         scheduleAdaptiveUpgrade()
     }
 
@@ -461,6 +473,7 @@ final class PlayerModel: ObservableObject {
     /// expired or dead) so Retry re-resolves from scratch, and stop
     /// the player instead of leaving it buffering behind the error.
     private func fail() {
+        AppDiagnostics.shared.record("Playback failed")
         Streams.invalidate(video.url)
         disposePlayer()
         ready = false
@@ -782,6 +795,10 @@ final class PlayerModel: ObservableObject {
     /// Teardown on disappear: stop watchdog, observers and playback;
     /// nothing keeps buffering or sounding off-screen.
     func teardown() {
+        AppDiagnostics.shared.record("Playback closed", details: [
+            "wasReady": ready ? "yes" : "no",
+            "wasPlaying": intendedPlaying ? "yes" : "no"
+        ])
         tornDown = true
         started = false
         generation += 1

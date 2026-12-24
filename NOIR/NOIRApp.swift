@@ -52,6 +52,27 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     func application(
         _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        AppDiagnostics.shared.start()
+        AppDiagnostics.shared.recordAppState("active")
+        return true
+    }
+
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        AppDiagnostics.shared.recordAppState("background")
+    }
+
+    func applicationWillEnterForeground(_ application: UIApplication) {
+        AppDiagnostics.shared.recordAppState("foreground")
+    }
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        AppDiagnostics.shared.markTerminationCallback()
+    }
+
+    func application(
+        _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
     ) -> UIInterfaceOrientationMask {
         Self.orientationMask
@@ -263,6 +284,9 @@ private struct ShellView: View {
     private func select(_ t: NoirTab) {
         if t == tab { return }
         withAnimation(Motion.selectionSpring) { tab = t }
+        AppDiagnostics.shared.record("Tab selected", details: [
+            "tab": String(describing: t)
+        ])
         Haptics.play(.selection)
         minimized = false
     }
