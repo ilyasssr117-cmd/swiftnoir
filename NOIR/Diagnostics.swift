@@ -166,10 +166,10 @@ final class AppDiagnostics: NSObject, MXMetricManagerSubscriber {
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return text.split(separator: "\n", omittingEmptySubsequences: true)
+        return Array(text.split(separator: "\n", omittingEmptySubsequences: true)
             .suffix(80)
             .compactMap { try? decoder.decode(Event.self, from: Data($0.utf8)) }
-            .reversed()
+            .reversed())
     }
 
     // MARK: MetricKit
