@@ -6,7 +6,8 @@
 	objectVersion = 56;
 	objects = {
 
-/* Begin PBXBuildFile section */
+		B61A8C3E9D2F4A7180C5D6E7 /* Diagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = D83B1F5A7C9E4D2B8A6F0134 /* Diagnostics.swift */; };
+
 		E9C05CE0CEB38CA1C2B8FB3B /* Buttons.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65B37376D9BDF1CAB38826E1 /* Buttons.swift */; };
 		7A3791A87025E4F6CBDB72E1 /* Cache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76CBD7C25347FF2C12D10E95 /* Cache.swift */; };
 		B7914100C01074D50352852F /* Dock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F07666B5C400B93DBDE7694 /* Dock.swift */; };
@@ -34,7 +35,8 @@
 		2B4A2C08D382ED0CB67D3F18 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BE471734216310C4D69C4A16 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
-/* Begin PBXFileReference section */
+		D83B1F5A7C9E4D2B8A6F0134 /* Diagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Diagnostics.swift; sourceTree = "<group>"; };
+
 		65B37376D9BDF1CAB38826E1 /* Buttons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Buttons.swift; sourceTree = "<group>"; };
 		76CBD7C25347FF2C12D10E95 /* Cache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Cache.swift; sourceTree = "<group>"; };
 		7F07666B5C400B93DBDE7694 /* Dock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dock.swift; sourceTree = "<group>"; };
@@ -87,6 +89,7 @@
 			isa = PBXGroup;
 			children = (
 				65B37376D9BDF1CAB38826E1 /* Buttons.swift */,
+				D83B1F5A7C9E4D2B8A6F0134 /* Diagnostics.swift */,
 				76CBD7C25347FF2C12D10E95 /* Cache.swift */,
 				7F07666B5C400B93DBDE7694 /* Dock.swift */,
 				7E3B78D5FE28F6C54607D4B4 /* DownloadManager.swift */,
@@ -194,6 +197,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				E9C05CE0CEB38CA1C2B8FB3B /* Buttons.swift in Sources */,
+				B61A8C3E9D2F4A7180C5D6E7 /* Diagnostics.swift in Sources */,
 				7A3791A87025E4F6CBDB72E1 /* Cache.swift in Sources */,
 				B7914100C01074D50352852F /* Dock.swift in Sources */,
 				DEC57144EAAD240F690A1575 /* DownloadManager.swift in Sources */,
