@@ -33,6 +33,10 @@ final class AppDiagnostics: NSObject, MXMetricManagerSubscriber {
         let physicalMemoryMB: Int
         let logBytes: Int
         let memoryWarningCount: Int
+        let networkRequests: Int
+        let streamProbes: Int
+        let activeNetworkRequests: Int
+        let activeStreamProbes: Int
     }
 
     private let queue = DispatchQueue(label: "com.noir.app.diagnostics")
@@ -244,6 +248,10 @@ final class AppDiagnostics: NSObject, MXMetricManagerSubscriber {
 
     func snapshot() -> Snapshot {
         let memory = Self.availableMemoryMB()
+        let networkRequests = NetStats.pageGets
+        let streamProbes = NetStats.probes
+        let activeNetworkRequests = NetStats.activePageGets
+        let activeStreamProbes = NetStats.activeProbes
         return queue.sync {
             guard let directory = diagnosticsDirectory() else {
                 return Snapshot(
@@ -259,7 +267,11 @@ final class AppDiagnostics: NSObject, MXMetricManagerSubscriber {
                     availableMemoryMB: memory,
                     physicalMemoryMB: Int(ProcessInfo.processInfo.physicalMemory / 1_048_576),
                     logBytes: 0,
-                    memoryWarningCount: defaults.integer(forKey: memoryWarningCountKey))
+                    memoryWarningCount: defaults.integer(forKey: memoryWarningCountKey),
+                    networkRequests: networkRequests,
+                    streamProbes: streamProbes,
+                    activeNetworkRequests: activeNetworkRequests,
+                    activeStreamProbes: activeStreamProbes)
             }
             let files = (try? FileManager.default.contentsOfDirectory(
                 at: directory, includingPropertiesForKeys: nil,
@@ -278,7 +290,11 @@ final class AppDiagnostics: NSObject, MXMetricManagerSubscriber {
                 availableMemoryMB: memory,
                 physicalMemoryMB: Int(ProcessInfo.processInfo.physicalMemory / 1_048_576),
                 logBytes: (try? Data(contentsOf: logURL).count) ?? 0,
-                memoryWarningCount: defaults.integer(forKey: memoryWarningCountKey))
+                memoryWarningCount: defaults.integer(forKey: memoryWarningCountKey),
+                networkRequests: networkRequests,
+                streamProbes: streamProbes,
+                activeNetworkRequests: activeNetworkRequests,
+                activeStreamProbes: activeStreamProbes)
         }
     }
 
@@ -396,6 +412,7 @@ struct DiagnosticsView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     previousSessionCard
                     memoryCard
+                    networkCard
                     metricKitCard
                     actions
                     eventJournal
@@ -480,6 +497,23 @@ struct DiagnosticsView: View {
             valueLine("Physical device memory", "\(snapshot.physicalMemoryMB) MB")
             valueLine("Memory warnings this install", "\(snapshot.memoryWarningCount)")
             Text("Available memory is a live estimate, not a measurement of the app's exact memory footprint. A warning is evidence of pressure, not proof that it caused an exit.")
+                .font(N.caption).foregroundColor(N.sub)
+        }
+        .padding(14).background(N.surface)
+        .clipShape(RoundedRectangle(cornerRadius: Radii.card, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Radii.card, style: .continuous)
+            .strokeBorder(N.line, lineWidth: 0.5))
+    }
+
+    private var networkCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Network activity", systemImage: "network")
+                .font(N.label).foregroundColor(N.text)
+            valueLine("Page, image and player requests issued", "\(snapshot.networkRequests)")
+            valueLine("Stream probes issued", "\(snapshot.streamProbes)")
+            valueLine("Requests active now", "\(snapshot.activeNetworkRequests)")
+            valueLine("Stream probes active now", "\(snapshot.activeStreamProbes)")
+            Text("Counts are since this app process launched. Failed requests are listed in Recent activity without their URLs.")
                 .font(N.caption).foregroundColor(N.sub)
         }
         .padding(14).background(N.surface)
