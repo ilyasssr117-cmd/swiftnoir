@@ -159,38 +159,10 @@ enum DiskCache {
     }
 }
 
-// MARK: - Thumbnail cache (bounded progressive preview + final downsample)
+// MARK: - Thumbnail cache (single final downsample)
 
-/// Two small ImageIO previews restore early visual feedback without the old
-/// unbounded repeated decoding. The final poster is decoded once at cell size.
-private final class IncrementalThumbDecoder: @unchecked Sendable {
-    private let source = CGImageSourceCreateIncremental(nil)
-    private let lock = NSLock()
-    private var lastDecodedBytes = 0
-    private var updates = 0
-
-    func preview(_ data: Data, maxPixel: Int) -> UIImage? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard updates < kMaxThumbnailProgressUpdates,
-              data.count >= lastDecodedBytes + 24 * 1024 else { return nil }
-        lastDecodedBytes = data.count
-        updates += 1
-        CGImageSourceUpdateData(source, data as CFData, false)
-        guard CGImageSourceGetCount(source) > 0 else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: min(240, max(120, maxPixel / 3)),
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(
-            source, 0, options as CFDictionary) else { return nil }
-        return UIImage(cgImage: cg)
-    }
-}
-
-typealias ThumbnailPreviewHandler = @MainActor @Sendable (UIImage) -> Void
+// Decode each poster once, after its bounded network response completes.
+// This avoids overlapping incremental decodes on 4 GB devices.
 
 final class ImageCache: @unchecked Sendable {
     static let shared = ImageCache()
@@ -204,7 +176,6 @@ final class ImageCache: @unchecked Sendable {
     private let lock = NSLock()
     private var flights: [String: Flight] = [:]
     private var subscribers: [String: Set<UUID>] = [:]
-    private var previewHandlers: [String: [UUID: ThumbnailPreviewHandler]] = [:]
     private let maxObjects = NOIRResourceBudget.current.isLowMemory ? 64 : 100
     private let memoryCostLimit = NOIRResourceBudget.current.thumbnailMemoryBytes
     private let diskByteLimit = NOIRResourceBudget.current.thumbnailDiskBytes
@@ -261,16 +232,12 @@ final class ImageCache: @unchecked Sendable {
 
     func image(
         url: String, referer: String, targetMaxPixel: Int = 480,
-        priority: TaskPriority = .userInitiated,
-        onPreview: ThumbnailPreviewHandler? = nil
+        priority: TaskPriority = .userInitiated
     ) async -> UIImage? {
         let pixel = boundedPixel(targetMaxPixel)
         let key = cacheKey(url, maxPixel: pixel)
         if let hit = memory.object(forKey: key as NSString) {
             AppDiagnostics.shared.record("Thumbnail memory cache hit")
-            if let onPreview {
-                Task { @MainActor in onPreview(hit) }
-            }
             return hit
         }
 
@@ -287,7 +254,6 @@ final class ImageCache: @unchecked Sendable {
                 let loaded = await load(url: url, referer: referer,
                                         key: key, targetMaxPixel: pixel)
                 lock.lock()
-                previewHandlers.removeValue(forKey: key)
                 if flights[key]?.id == id { flights.removeValue(forKey: key) }
                 lock.unlock()
                 return loaded
@@ -296,7 +262,6 @@ final class ImageCache: @unchecked Sendable {
             flights[key] = flight
         }
         subscribers[key, default: []].insert(subscriber)
-        if let onPreview { previewHandlers[key, default: [:]][subscriber] = onPreview }
         lock.unlock()
 
         let result = await withTaskCancellationHandler {
@@ -312,24 +277,13 @@ final class ImageCache: @unchecked Sendable {
         var cancel: Task<UIImage?, Never>?
         lock.lock()
         if subscribers[key]?.remove(id) != nil {
-            previewHandlers[key]?.removeValue(forKey: id)
             if subscribers[key]?.isEmpty == true {
                 subscribers.removeValue(forKey: key)
-                previewHandlers.removeValue(forKey: key)
                 cancel = flights.removeValue(forKey: key)?.task
             }
         }
         lock.unlock()
         cancel?.cancel()
-    }
-
-    private func publishPreview(_ image: UIImage, key: String) {
-        lock.lock()
-        let handlers = previewHandlers[key].map { Array($0.values) } ?? []
-        lock.unlock()
-        for handler in handlers {
-            Task { @MainActor in handler(image) }
-        }
     }
 
     private func load(url: String, referer: String, key: String,
@@ -346,26 +300,13 @@ final class ImageCache: @unchecked Sendable {
         }
 
         AppDiagnostics.shared.record("Thumbnail download started")
-        // One bounded retry for transient CDN/Referer failures. Each attempt
-        // emits at most two small previews; the final poster is decoded once
-        // at the cell's physical-pixel size.
+        // One bounded retry for transient CDN/Referer failures. The response
+        // is byte-capped and decoded once after the download completes.
         for attempt in 0..<2 {
             if Task.isCancelled { return nil }
-            // A new incremental decoder per network attempt prevents a failed
-            // first response from contaminating the retry's image bytes.
-            let decoder = IncrementalThumbDecoder()
             let data = await Net.getImageBytes(
                 url, referer: attempt == 0 ? referer : "",
-                timeout: 4.5, maxBytes: NOIRResourceBudget.current.maxImageBytes,
-                onProgress: { [weak self] bytes in
-                    // ImageIO work runs away from URLSession's delegate queue;
-                    // each attempt can publish no more than two tiny previews.
-                    Task.detached(priority: .utility) {
-                        guard let preview = decoder.preview(
-                            bytes, maxPixel: targetMaxPixel) else { return }
-                        self?.publishPreview(preview, key: key)
-                    }
-                })
+                timeout: 4.5, maxBytes: NOIRResourceBudget.current.maxImageBytes)
             if Task.isCancelled { return nil }
             if let data, let image = downsample(data, maxPixel: targetMaxPixel) {
                 if Task.isCancelled { return nil }
@@ -472,7 +413,6 @@ final class ImageCache: @unchecked Sendable {
         let tasks = flights.values.map(\.task)
         flights.removeAll()
         subscribers.removeAll()
-        previewHandlers.removeAll()
         lock.unlock()
         tasks.forEach { $0.cancel() }
         memory.removeAllObjects()
