@@ -238,7 +238,7 @@ final class PlayerModel: ObservableObject {
         let res = await Streams.resolve(pageUrl: video.url, expectedSeconds: video.seconds)
         if tornDown || gen != generation { return }
         AppDiagnostics.shared.record("Stream resolution completed", details: [
-            "candidates": "\\(res.candidates.count)",
+            "candidates": "\(res.candidates.count)",
             "hasEmbed": res.embed == nil ? "no" : "yes"
         ])
         candidates = res.candidates
@@ -279,7 +279,7 @@ final class PlayerModel: ObservableObject {
     func play(_ i: Int, resumeAt: Double? = nil, playAfter: Bool? = nil) async {
         if busy || i < 0 || i >= candidates.count { return }
         AppDiagnostics.shared.record("Playback candidate started", details: [
-            "candidateIndex": "\\(i)"
+            "candidateIndex": "\(i)"
         ])
         // Exactly one player per candidate: re-entering for the
         // candidate already loaded must not re-request the stream.
@@ -401,7 +401,7 @@ final class PlayerModel: ObservableObject {
         guard timeToFirstFrame == nil else { return }
         timeToFirstFrame = max(0, Date().timeIntervalSince(startupBeganAt))
         AppDiagnostics.shared.record("Playback first frame", details: [
-            "startupMilliseconds": "\\(Int((timeToFirstFrame ?? 0) * 1000))"
+            "startupMilliseconds": "\(Int((timeToFirstFrame ?? 0) * 1000))"
         ])
         scheduleAdaptiveUpgrade()
     }
