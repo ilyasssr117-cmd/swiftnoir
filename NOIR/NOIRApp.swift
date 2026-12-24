@@ -59,6 +59,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    func applicationWillResignActive(_ application: UIApplication) {
+        AppDiagnostics.shared.recordAppState("inactive")
+    }
+
+    func applicationDidBecomeActive(_ application: UIApplication) {
+        AppDiagnostics.shared.recordAppState("active")
+    }
+
     func applicationDidEnterBackground(_ application: UIApplication) {
         AppDiagnostics.shared.recordAppState("background")
     }

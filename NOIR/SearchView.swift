@@ -131,7 +131,7 @@ struct SearchView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
                     .focused($focused)
-                    .onSubmit { search(text) }
+                    .onSubmit { submitSearch() }
                     .onChange(of: text) { onChanged($0) }
                 if text.isEmpty {
                     Spacer().frame(width: 11)
@@ -255,9 +255,19 @@ struct SearchView: View {
 
     // MARK: - Search logic (search_page.dart)
 
+    private func submitSearch() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        search(text)
+    }
+
     private func search(_ raw: String, page targetPage: Int = 1) {
         let q = raw.trimmingCharacters(in: .whitespaces)
         if q.count < Self.minLength { return }
+        debounceTask?.cancel()
+        debounceTask = nil
+        // Ignore a second submit for the same page while its request is active.
+        if q == query && targetPage == page && loading { return }
         AppDiagnostics.shared.record("Search started", details: [
             "page": "\(targetPage)"
         ])
@@ -341,6 +351,9 @@ struct SearchView: View {
             videos = []
             return
         }
+        // Programmatic recent-search selection sets query before SwiftUI
+        // delivers this binding change; do not schedule a duplicate search.
+        if trimmed == query { return }
         if trimmed.count >= Self.minLength {
             // Old results belong to the old query: clear them NOW, not
             // after the debounce, so a stale card can never be tapped
@@ -378,6 +391,8 @@ struct SearchView: View {
     }
 
     private func use(_ term: String) {
+        debounceTask?.cancel()
+        debounceTask = nil
         text = term
         focused = false
         search(term)
