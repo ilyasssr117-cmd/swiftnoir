@@ -52,6 +52,27 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     func application(
         _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        AppDiagnostics.shared.start()
+        AppDiagnostics.shared.recordAppState("active")
+        return true
+    }
+
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        AppDiagnostics.shared.recordAppState("background")
+    }
+
+    func applicationWillEnterForeground(_ application: UIApplication) {
+        AppDiagnostics.shared.recordAppState("foreground")
+    }
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        AppDiagnostics.shared.markTerminationCallback()
+    }
+
+    func application(
+        _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
     ) -> UIInterfaceOrientationMask {
         Self.orientationMask
