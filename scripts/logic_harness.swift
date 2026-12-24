@@ -398,11 +398,21 @@ check("timed-out source result is appended to unseen tail",
 // The same source-page confirmation helper used by the live fetch path
 // retains generic cards only when that exact response has some query signal
 // and no fallback marker was detected.
-let confirmedPage = SearchParser.confirmedQueryPageItems([
+// Partial signal alone must not confirm random siblings (the "prii feet"
+// flood: pages full of generic "feet" cards vouching for unrelated lists).
+let partialOnlyPage = SearchParser.confirmedQueryPageItems([
     v("Valerica scene", url: "https://response.example/1"),
     v("Generic card from same search response", url: "https://response.example/2")
 ], query: "Valerica Steele")
-eq("clean exact-query page retains its generic Tier-2 sibling",
+eq("partial-only page keeps signal card, drops random sibling",
+   partialOnlyPage.map { $0.title }, ["Valerica scene"])
+// A page containing a full-coverage card may confirm its siblings, so
+// metadata-poor real videos are kept in the tail, not deleted.
+let confirmedPage = SearchParser.confirmedQueryPageItems([
+    v("Valerica Steele scene", url: "https://response.example/1"),
+    v("Generic card from same search response", url: "https://response.example/2")
+], query: "Valerica Steele")
+eq("full-coverage page retains its generic Tier-2 sibling",
    confirmedPage.count, 2)
 check("generic sibling receives source confirmation",
       confirmedPage.last?.sourceQueryConfirmation
@@ -817,25 +827,92 @@ do {
     eq("D surname false positive demoted", SearchParser.rankBatch(
         [v("Mia Steele", url: u("m")), exact], query: q).last?.title, "Mia Steele")
     var ledger = PageLedger()
-    let p1 = ledger.commit(page: 1, ranked: ranked, pageSize: 60)
+    let p1 = ledger.commit(page: 1, ranked: ranked, pageSize: 60, query: q)
+    eq("E block first on page 1", p1.first?.key, exact.key)
     let late = v("Valerica Steele late", url: u("late"))
     let ranked2 = SearchParser.rankBatch(noise + [exact, late], query: q)
-    eq("E page 1 unchanged after late arrival",
-       ledger.commit(page: 1, ranked: ranked2, pageSize: 60).map { $0.key }, p1.map { $0.key })
-    let p2 = ledger.commit(page: 2, ranked: ranked2, pageSize: 60)
+    // Late full-coverage inserts at the end of the block on page 1,
+    // shifting the last lesser card to page 2 — never scattered.
+    let p1After = ledger.commit(page: 1, ranked: ranked2, pageSize: 60, query: q)
+    eq("E late exact joins block on page 1",
+       Array(p1After.prefix(2)).map { $0.key }, [exact.key, late.key])
+    let p2 = ledger.commit(page: 2, ranked: ranked2, pageSize: 60, query: q)
     eq("E page 2 is the rest", p2.count, 12)
-    eq("F slow result heads the tail", p2.first?.key, late.key)
+    check("E no exact stranded on page 2",
+          p2.allSatisfy { SearchParser.admissionTier($0, query: q) != 0 })
     var short = PageLedger()
-    short.commit(page: 1, ranked: [exact], pageSize: 60)
-    eq("F short page only appends", short.commit(page: 1, ranked: [late, exact], pageSize: 60)
+    short.commit(page: 1, ranked: [exact], pageSize: 60, query: q)
+    eq("F short page grows inside block", short.commit(
+        page: 1, ranked: [late, exact], pageSize: 60, query: q)
         .map { $0.key }, [exact.key, late.key])
+    // First-paint gate: while page 1 is live only full-coverage cards
+    // enter it; random tier-1 filler never paints and never swaps out.
     var live = PageLedger()
-    live.replaceLive(ranked: Array(noise.prefix(60)), pageSize: 60)
-    eq("J late best result reaches live page 1", live.replaceLive(
-        ranked: [late] + noise, pageSize: 60).first?.key, late.key)
-    live.isFrozen = true
-    eq("J locked page does not move", live.replaceLive(
-        ranked: [exact] + noise, pageSize: 60).first?.key, late.key)
+    let randomFirst = (0..<60).map {
+        v("Random unrelated \($0)", url: u("r\($0)"))
+    }
+    eq("J random tier-1 never paints page 1",
+       live.commit(page: 1,
+                   ranked: SearchParser.rankBatch(noise, query: q),
+                   pageSize: 60,
+                   accept: { SearchParser.admissionTier($0, query: q) == 0 })
+           .count, 0)
+    let firstPaint = live.commit(
+        page: 1, ranked: SearchParser.rankBatch(noise + [exact], query: q),
+        pageSize: 60,
+        accept: { SearchParser.admissionTier($0, query: q) == 0 })
+    eq("J exact paints first", firstPaint.first?.key, exact.key)
+    // Later arrivals append only; shown cards keep position and page.
+    let grown = live.commit(
+        page: 1, ranked: SearchParser.rankBatch(noise + [exact, late], query: q),
+        pageSize: 60, query: q)
+    eq("J block head never moves", grown.first?.key, exact.key)
+    eq("J late exact second, inside block",
+       grown.dropFirst().first?.key, late.key)
+    eq("J page 1 stable on revisit",
+       live.commit(page: 1, ranked: ranked2, pageSize: 60, query: q).map { $0.key },
+       grown.map { $0.key })
+
+    // K: general contiguity, any query (not a performer name).
+    // Full-coverage cards arriving late, interleaved with lesser
+    // commits across pages, must end as ONE block from page 1:
+    // every full-coverage card before the first lesser card in the
+    // whole page sequence.
+    do {
+        let gq = "feet worship"
+        func gu(_ n: String) -> String { "https://gen.example/\(n)" }
+        let lesser = (0..<130).map { v("Feet clip \($0)", url: gu("l\($0)")) }
+        let blockA = (0..<40).map { v("Feet worship \($0)", url: gu("a\($0)")) }
+        let blockLate = (0..<50).map {
+            v("Worship session", url: gu("b\($0)"), tags: "feet worship")
+        }
+        var book = PageLedger()
+        // Page 1-2 committed with only part of the block known.
+        _ = book.commit(page: 1, ranked: SearchParser.rankBatch(
+            lesser + blockA, query: gq), pageSize: 60, query: gq)
+        _ = book.commit(page: 2, ranked: SearchParser.rankBatch(
+            lesser + blockA, query: gq), pageSize: 60, query: gq)
+        // Late full-coverage batch lands while reading page 3.
+        let all = SearchParser.rankBatch(lesser + blockA + blockLate, query: gq)
+        _ = book.commit(page: 3, ranked: all, pageSize: 60, query: gq)
+        _ = book.commit(page: 4, ranked: all, pageSize: 60, query: gq)
+        let flat = book.pages.joined()
+        let firstLesser = flat.firstIndex {
+            SearchParser.admissionTier($0, query: gq) != 0
+        } ?? flat.count
+        eq("K whole block before first lesser", firstLesser, 90)
+        check("K no full-coverage after lesser starts",
+              flat.dropFirst(firstLesser).allSatisfy {
+                  SearchParser.admissionTier($0, query: gq) != 0
+              })
+        eq("K block spans pages 1-2 only",
+           book.pages.prefix(2).joined().filter {
+               SearchParser.admissionTier($0, query: gq) == 0
+           }.count, 90)
+        check("K lesser kept after block, not deleted",
+              flat.count == 220)
+    }
+    _ = randomFirst
     eq("G merge order ignores arrival order",
        SearchParser.rankBatch(noise, query: q).map { $0.key },
        SearchParser.rankBatch(noise.reversed(), query: q).map { $0.key })
@@ -853,6 +930,20 @@ do {
     let got = await waiter.value
     check("I cancelled waiter gets no slot", !got)
 }
+
+// Ad cards: confirmed patterns dropped, thin-metadata real videos kept.
+check("ad host dropped", SearchParser.isAdCard(
+    title: "Hot video", url: "https://ads.exoclick.com/click/1",
+    thumb: "https://example.com/t.jpg"))
+check("cam ad title dropped", SearchParser.isAdCard(
+    title: "Live cam girls waiting", url: "https://example.com/video/1",
+    thumb: "https://example.com/t.jpg"))
+check("ad thumb host dropped", SearchParser.isAdCard(
+    title: "Some title", url: "https://example.com/video/2",
+    thumb: "https://cdn.juicyads.com/b.jpg"))
+check("real thin-metadata video kept", !SearchParser.isAdCard(
+    title: "Prii Feet worship", url: "https://example.com/video/3",
+    thumb: "https://example.com/t.jpg"))
 
 print("\(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

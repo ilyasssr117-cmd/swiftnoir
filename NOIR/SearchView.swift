@@ -27,11 +27,15 @@ struct SearchView: View {
     /// SearchEngine retains the committed ordering, so evicted UI pages can be
     /// reconstructed without holding every 60-item array in RAM.
     private func rememberPage(_ items: [VideoItem], number: Int) {
+        // Keep every visited page exactly as shown. Evicting pages forced
+        // refetches whose content could differ (a page "disappearing" and
+        // its cards resurfacing later). 20 pages x 60 lightweight items
+        // is a bounded, small footprint.
         pageCache[number] = items
-        while pageCache.count > 3 {
-            let removable = pageCache.keys.filter { $0 != 1 && $0 != number }
-                .sorted().first ?? pageCache.keys.filter { $0 != number }.sorted().first
-            guard let removable else { break }
+        while pageCache.count > 20 {
+            guard let removable = pageCache.keys
+                .filter({ $0 != 1 && $0 != number }).sorted().first
+            else { break }
             pageCache.removeValue(forKey: removable)
             donePages.remove(removable)
         }
@@ -293,14 +297,12 @@ struct SearchView: View {
         }
         query = q
         loadTask?.cancel()
-        // Visited page: return exactly as left, no refetch, no reorder.
-        if let hit = pageCache[targetPage], donePages.contains(targetPage) {
-            loading = false
-            searched = true
-            page = targetPage
-            videos = hit
-            return
-        }
+        // Visited page: paint the cached copy immediately, but still
+        // re-stream it. A full-coverage card that arrived late inserts
+        // at the end of the contiguous block and shifts lesser cards
+        // right, so a frozen UI copy would keep showing the block
+        // scattered across pages. The engine yields the committed
+        // page first, then any correction.
         loading = true
         searched = true
         page = targetPage
@@ -309,13 +311,9 @@ struct SearchView: View {
             query: q, page: targetPage,
             onHasNext: { hasNext in
                 Task { @MainActor in
-                    if hasNext {
-                        maxPage = max(maxPage, targetPage + 1)
-                    } else if targetPage == 1 {
-                        maxPage = 1
-                    } else {
-                        maxPage = min(maxPage, targetPage)
-                    }
+                    // Monotonic: the page count never shrinks under the
+                    // reader; a late hasNext=false only stops growth.
+                    maxPage = max(maxPage, hasNext ? targetPage + 1 : targetPage)
                 }
             })
         loadTask = Task { @MainActor in

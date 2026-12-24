@@ -26,8 +26,17 @@ enum MemoryGovernor {
     }
 }
 
-/// Committed application pages. A shown card never moves or vanishes;
-/// a short page only gains cards at its end, and only while it is last.
+/// Committed application pages, ordered as ONE sequence with a hard
+/// invariant for every query (not per-name/per-source): every
+/// full-coverage card (admission tier 0 — all query terms evidenced,
+/// exact phrase or split across fields) forms a single contiguous
+/// block starting at page 1, and only after that block ends do
+/// lesser matches (partial / source-confirmed) appear. A full-
+/// coverage card that arrives late — after lesser cards were already
+/// committed — is inserted at the end of the block, shifting lesser
+/// cards right across page boundaries, instead of being appended to
+/// whatever page happens to be last. Within each class, shown cards
+/// keep their relative order and never vanish.
 struct PageLedger {
     static let maxPages = 20
     private(set) var pages: [[VideoItem]] = []
@@ -60,22 +69,52 @@ struct PageLedger {
         pages.append(items)
     }
 
+    /// Merge newly ranked cards into the committed sequence while
+    /// preserving the contiguous full-coverage block (see type doc).
+    /// `accept` gates which unseen cards may enter at all right now
+    /// (the engine withholds lesser matches until the first source
+    /// sweep settles); rejected cards stay unseen for a later commit.
+    /// Only as many cards as fill the requested page are taken from
+    /// `ranked`, so a partial preview cannot flood later pages with
+    /// lesser cards ahead of full-coverage cards still in flight —
+    /// except that unseen full-coverage cards are always taken, even
+    /// beyond the requested page, because they belong to the block.
     @discardableResult
     mutating func commit(page: Int, ranked: [VideoItem], pageSize: Int,
+                         query: String = "",
                          accept: (VideoItem) -> Bool = { _ in true }) -> [VideoItem] {
         guard page >= 1, page <= Self.maxPages, pageSize > 0 else { return [] }
-        if page < pages.count { return pages[page - 1] }
-        while pages.count < page - 1 {
-            let next = Array(unseen(ranked).prefix(pageSize))
-            if next.isEmpty { return [] }
-            pages.append(next)
+        func isBlock(_ v: VideoItem) -> Bool {
+            !query.isEmpty
+                && SearchParser.admissionTier(v, query: query) == 0
         }
-        var current = items(page)
-        let room = max(0, pageSize - current.count)
-        current += Array(unseen(ranked).filter(accept).prefix(room))
-        if current.isEmpty { return [] }
-        if pages.count < page { pages.append(current) } else { pages[page - 1] = current }
-        return current
+        let flat = Array(pages.joined())
+        let candidates = unseen(ranked).filter(accept)
+        // Take every unseen full-coverage card; take lesser cards only
+        // up to filling the requested page.
+        var taken: [VideoItem] = []
+        let blockTaken = candidates.filter(isBlock).count
+        var lesserBudget = max(0, page * pageSize - flat.count - blockTaken)
+        for v in candidates {
+            if isBlock(v) {
+                taken.append(v)
+            } else if lesserBudget > 0 {
+                taken.append(v)
+                lesserBudget -= 1
+            }
+        }
+        if taken.isEmpty { return items(page) }
+        let merged = flat.filter(isBlock) + taken.filter(isBlock)
+            + flat.filter { !isBlock($0) } + taken.filter { !isBlock($0) }
+        let capped = Array(merged.prefix(Self.maxPages * pageSize))
+        var rebuilt: [[VideoItem]] = []
+        var index = 0
+        while index < capped.count {
+            rebuilt.append(Array(capped[index..<min(index + pageSize, capped.count)]))
+            index += pageSize
+        }
+        pages = rebuilt
+        return items(page)
     }
 }
 
@@ -817,12 +856,18 @@ enum SearchParser {
               !uniqueTokens(query).isEmpty,
               items.contains(where: { termCoverage($0, query: query) > 0 })
         else { return [] }
-        // Multi-word queries: one stray common word must not vouch for a
-        // whole random list. Cards with their own signal are still kept.
+        // Multi-word queries: partial signal alone (e.g. only the generic
+        // word "feet" on a "prii feet" search) must not vouch for a whole
+        // random list — that flooded page 1 with unrelated cards. No-signal
+        // siblings are source-confirmed only when this exact page contains
+        // at least one full-coverage card; otherwise only cards carrying
+        // their own signal survive (partial evidence, later pages).
         let terms = uniqueTokens(query).count
         let coverage = items.map { termCoverage($0, query: query) }
-        if terms > 1 && !coverage.contains(terms)
-            && coverage.filter({ $0 > 0 }).count * 4 < items.count {
+        if terms > 1 && !coverage.contains(terms) {
+            return items.filter { termCoverage($0, query: query) > 0 }
+        }
+        if coverage.filter({ $0 > 0 }).count * 4 < items.count {
             return items.filter { termCoverage($0, query: query) > 0 }
         }
         let confirmation = queryConfirmationKey(query)
@@ -852,6 +897,45 @@ enum SearchParser {
         // Cached Tier-2 cards carry a persisted confirmation for this exact
         // normalized query. The global ranker rejects confirmations for others.
         return rankBatch(displayable, query: query)
+    }
+
+    /// Ad cards masquerade as videos: banner anchors with an image and a
+    /// duration borrowed from a neighbouring container. They cannot play,
+    /// so they are dropped on confirmed ad patterns only — a real video
+    /// with thin metadata but no ad pattern is never removed by this.
+    static let adHosts: [String] = [
+        "exoclick", "juicyads", "trafficjunky", "adsterra", "popads",
+        "popcash", "clickadu", "hilltopads", "propellerads", "adcash",
+        "ero-advertising", "doubleclick", "googlesyndication", "adskeeper",
+        "mgid.com", "taboola", "outbrain", "revcontent", "chaturbate",
+        "livejasmin", "stripchat", "bongacams", "cam4.com", "myfreecams",
+        "adultfriendfinder", "benaughty", "meetnfuck", "fuckbook",
+        "ashleymadison", "fling.com", "snapsext", "localsluts",
+        "adserver", "adclick", "clickaine", "galaksion", "pushground",
+    ]
+    static let adTitleMarkers: [String] = [
+        "advertisement", "sponsored", "meet singles", "hot singles",
+        "singles near", "girls near you", "live cam", "cam girls",
+        "watch live now", "sex chat", "video chat with", "free trial",
+        "join now free", "sign up free", "play now", "install now",
+        "download the app", "casino", "betting", "make money",
+        "earn money", "work from home", "weight loss", "enlargement",
+        "dating near", "stripchat", "chaturbate", "livejasmin",
+    ]
+    static let adUrlMarkers: [String] = [
+        "/ad/", "/ads/", "/banner", "/sponsor", "/promo/", "/campaign",
+        "/click.php", "/out.php", "/go.php", "utm_medium=cpc",
+        "utm_source=ad", "/tracking", "/redirect?url=", "affiliate",
+    ]
+    static func isAdCard(title: String, url: String, thumb: String) -> Bool {
+        let u = url.lowercased()
+        let th = thumb.lowercased()
+        if adHosts.contains(where: { u.contains($0) || th.contains($0) }) {
+            return true
+        }
+        if adUrlMarkers.contains(where: { u.contains($0) }) { return true }
+        let t = title.lowercased()
+        return adTitleMarkers.contains(where: { t.contains($0) })
     }
 
     static func isJunk(title: String, url: String) -> Bool {
@@ -1016,7 +1100,8 @@ enum SearchParser {
             title = rxReplace(#"\b\d{1,2}:[0-5]\d(?::[0-5]\d)?\b"#, title, "")
                 .trimmingCharacters(in: .whitespaces)
             guard let url = resolveUrl(pageUrl, href) else { continue }
-            if isJunk(title: title, url: url) { continue }
+            if isJunk(title: title, url: url)
+                || isAdCard(title: title, url: url, thumb: thumbUrl) { continue }
             let (channel, tags) = cardSignals(a)
             var item = VideoItem(title: title, url: url, thumb: thumbUrl,
                                  seconds: seconds, referer: pageUrl,
@@ -1065,7 +1150,8 @@ enum SearchParser {
             let ss: Int = Int(m[6] ?? "") ?? 0
             let seconds: Int = hh * 3600 + mm * 60 + ss
             if title.isEmpty || thumbUrl.isEmpty || seconds < 30 { continue }
-            if isJunk(title: title, url: url) { continue }
+            if isJunk(title: title, url: url)
+                || isAdCard(title: title, url: url, thumb: thumbUrl) { continue }
             var item = VideoItem(title: title, url: url, thumb: thumbUrl,
                                  seconds: seconds, referer: pageUrl)
             item = item.withScore(smartScore(item, query: query))
@@ -1115,7 +1201,8 @@ enum SearchParser {
             if title.isEmpty || url.isEmpty
                 || thumbUrl.trimmingCharacters(in: .whitespaces).isEmpty
                 || seconds < 30 { continue }
-            if isJunk(title: title, url: url) { continue }
+            if isJunk(title: title, url: url)
+                || isAdCard(title: title, url: url, thumb: thumbUrl) { continue }
             func field(_ keys: [String]) -> String {
                 var values: [String] = []
                 var seen = Set<String>()
@@ -1559,7 +1646,7 @@ final class SearchEngine: @unchecked Sendable {
     static let sourceRequestTimeout: TimeInterval = 3
     static let sourceQueueTimeout: TimeInterval = maxSearchDuration
     /// Once something is painted, stop blocking here; tasks keep running.
-    static let softSearchDeadline: TimeInterval = 12
+    static let softSearchDeadline: TimeInterval = 7
     static let sourceParseQueueTimeout: TimeInterval =
         NOIRResourceBudget.current.isLowMemory ? 14 : 3
     static let maxNativeRoundsPerAppPage = 3
@@ -1598,6 +1685,12 @@ final class SearchEngine: @unchecked Sendable {
         var sourceProgress: [String: SearchSourceProgress] = [:]
         var ledger = PageLedger()
         var loadedPageOne = false
+        /// Lesser (non-full-coverage) cards may enter the ledger only
+        /// after the first all-source sweep settles, so the full-
+        /// coverage block is as complete as possible before anything
+        /// lesser is shown. Late full-coverage cards still insert at
+        /// the end of the block afterwards (PageLedger invariant).
+        var lesserReleased = false
 
         var hasMoreHosts: Set<String> {
             Set(sourceProgress.compactMap { $0.value.shouldFetch ? $0.key : nil })
@@ -1665,12 +1758,6 @@ final class SearchEngine: @unchecked Sendable {
     /// The reader scrolled or tapped: stop moving cards under their finger.
     func lockPage(channel: String) {
         lock.lock(); engagedChannels.insert(channel); lock.unlock()
-    }
-
-    private func isLive(_ channel: String, _ page: Int, _ ledger: PageLedger) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return channel == "search" && page == 1 && !ledger.isFrozen
-            && ledger.pages.count <= 1 && !engagedChannels.contains(channel)
     }
 
     private func hostTimeout(_ host: String) -> TimeInterval {
@@ -1760,6 +1847,7 @@ final class SearchEngine: @unchecked Sendable {
             merged.ledger = value.ledger
         }
         merged.loadedPageOne = merged.loadedPageOne || value.loadedPageOne
+        merged.lesserReleased = merged.lesserReleased || value.lesserReleased
         pools[key] = merged
         while poolOrder.count > Self.poolEntries {
             pools.removeValue(forKey: poolOrder.removeFirst())
@@ -1976,7 +2064,7 @@ final class SearchEngine: @unchecked Sendable {
                 "bodyBytes": "\(response.body.utf8.count)",
                 "page": "\(page)"
             ])
-            let parseTask = Task.detached(priority: .utility) {
+            let parseTask = Task.detached(priority: .userInitiated) {
                 SearchParser.parse(
                     body: response.body, pageUrl: finalURL, query: query,
                     fallbackRule: s.fallbackRule,
@@ -2100,8 +2188,13 @@ final class SearchEngine: @unchecked Sendable {
             switch event {
             case .result(let completion):
                 completed.append(completion)
-                if firstPaintReached, !completion.items.isEmpty,
-                   Date().timeIntervalSince(lastEmission) >= 0.40,
+                // Do not wait for the paint deadline when real (full-
+                // coverage) results have already arrived.
+                let hasStrong = completion.items.contains {
+                    SearchParser.admissionTier($0, query: query) == 0
+                }
+                if (firstPaintReached || hasStrong), !completion.items.isEmpty,
+                   Date().timeIntervalSince(lastEmission) >= 0.25,
                    let onPartial {
                     lastEmission = Date()
                     onPartial(completed.sorted { $0.index < $1.index })
@@ -2178,28 +2271,32 @@ final class SearchEngine: @unchecked Sendable {
         appendBounded(additional, to: &preview)
         let ranked = rankedPool(preview.rawItems, query: query)
         let before = pool.ledger.items(page).map { $0.key }
-        let pageItems: [VideoItem]
-        if isLive(channel, page, pool.ledger) {
-            // Cards already shown (e.g. from cache) compete too.
-            appendBounded(pool.ledger.items(1), to: &preview)
-            pageItems = pool.ledger.replaceLive(
-                ranked: rankedPool(preview.rawItems, query: query),
-                pageSize: Self.appPageSize)
-        } else {
-            if page == 1 { pool.ledger.isFrozen = true }
-            pageItems = pool.ledger.commit(
-                page: page, ranked: ranked, pageSize: Self.appPageSize)
-        }
+        // Until the first sweep settles, only full-coverage cards may
+        // enter the ledger (any page): lesser filler shown early is
+        // what scattered the block across pages. After release, lesser
+        // cards fill after the block; a late full-coverage card still
+        // inserts at the block's end, shifting lesser cards right.
+        let released = pool.lesserReleased
+        let pageItems = pool.ledger.commit(
+            page: page, ranked: ranked, pageSize: Self.appPageSize,
+            query: query,
+            accept: released
+                ? { _ in true }
+                : { SearchParser.admissionTier($0, query: query) == 0 })
         guard !pageItems.isEmpty, pageItems.map({ $0.key }) != before else { return false }
         onHasNext?(!pool.hasMoreHosts.isEmpty || !pool.ledger.unseen(ranked).isEmpty)
-        rememberPool("search-pool-v8|\(query.lowercased())", pool)
+        rememberPool("search-pool-v10|\(query.lowercased())", pool)
         yield(pageItems)
         return true
     }
 
     private func rankedPool(_ raw: [VideoItem], query: String) -> [VideoItem] {
         // Sorting first makes dedupe and metadata merge arrival-independent.
-        let eligible = raw.filter(isDisplayableResult).sorted { $0.url < $1.url }
+        let eligible = raw.filter {
+            isDisplayableResult($0)
+                && !SearchParser.isAdCard(title: $0.title, url: $0.url,
+                                          thumb: $0.thumb)
+        }.sorted { $0.url < $1.url }
         let consensus = SearchParser.consensusCounts(eligible)
         let deduped = StableResults.dedupeBatch(eligible, query: query)
         return Array(SearchParser.rankBatch(
@@ -2330,8 +2427,8 @@ final class SearchEngine: @unchecked Sendable {
         }
 
         let normalized = q.lowercased()
-        let poolKey = "search-pool-v8|\(normalized)"
-        let pageKey = "search-v8|\(normalized)#\(page)"
+        let poolKey = "search-pool-v10|\(normalized)"
+        let pageKey = "search-v10|\(normalized)#\(page)"
 
         // App-page changes for the same query share a generation. A genuinely
         // different query advances it and cancels only the obsolete query's
@@ -2367,7 +2464,7 @@ final class SearchEngine: @unchecked Sendable {
         // Restore committed pages if the in-memory pool was evicted.
         if page > 1 && poolState.ledger.pages.count < page - 1 {
             for number in (poolState.ledger.pages.count + 1)..<page {
-                let key = "search-v8|\(normalized)#\(number)"
+                let key = "search-v10|\(normalized)#\(number)"
                 var entry = cached(key)
                 if entry == nil, let disk = await DiskCache.read(key: key) {
                     if isStale(channel, gen) { return }
@@ -2416,7 +2513,14 @@ final class SearchEngine: @unchecked Sendable {
                     }
                 },
                 softAfter: Self.softSearchDeadline,
-                canStopEarly: { shownCached })
+                canStopEarly: {
+                    // Stop waiting early only when page 1 is already a
+                    // full page of full-coverage cards; otherwise keep
+                    // collecting the block until the sweep settles or
+                    // the hard duration cap hits, so lesser cards are
+                    // not released ahead of slow full-coverage ones.
+                    poolState.ledger.items(1).count >= Self.appPageSize
+                })
             if isStale(channel, gen) { return }
             for completion in completed { apply(completion, to: &poolState) }
             for completion in takeLateSourceResults(poolKey) {
@@ -2431,8 +2535,9 @@ final class SearchEngine: @unchecked Sendable {
         var ranked = rankedPool(poolState.rawItems, query: q)
         var nativeRounds = 1
 
-        // Give timed-out sites one longer try while page 1 can still change.
-        if isLive(channel, page, poolState.ledger),
+        // Give timed-out sites one longer try before lesser cards are
+        // released, while the block can still grow from native page 1.
+        if !poolState.lesserReleased,
            Date().timeIntervalSince(searchStartedAt) < Self.softSearchDeadline {
             let retries = pendingRequests(from: poolState).filter {
                 $0.page == 1
@@ -2457,14 +2562,23 @@ final class SearchEngine: @unchecked Sendable {
             rememberPool(poolKey, poolState)
             ranked = rankedPool(poolState.rawItems, query: q)
         }
+        // The first sweep (plus its retry) has settled or hit its time
+        // budget: lesser cards may now fill after the block. Anything
+        // full-coverage still in flight inserts at the block's end
+        // when it lands, so contiguity survives slow sources.
+        poolState.lesserReleased = true
 
         // These limits govern only how long this UI turn blocks. Any source
         // request not completed by the deadline remains alive in the task
         // registry and can be joined by background fill or the next app page.
         let roundLimit = page == 1
             ? Self.maxPageOneRounds : Self.maxNativeRoundsPerAppPage
-        while poolState.ledger.items(page).count
-                + poolState.ledger.unseen(ranked).count < Self.appPageSize,
+        while (poolState.ledger.items(page).count
+                + poolState.ledger.unseen(ranked).count < Self.appPageSize
+               || (poolState.ledger.items(page).isEmpty
+                   && !poolState.ledger.unseen(ranked).contains {
+                       SearchParser.admissionTier($0, query: q) == 0
+                   })),
               !(shownCached && Date().timeIntervalSince(searchStartedAt)
                 >= Self.softSearchDeadline),
               !poolState.hasMoreHosts.isEmpty,
@@ -2503,10 +2617,12 @@ final class SearchEngine: @unchecked Sendable {
         }
 
         if isStale(channel, gen) { return }
-        let pageItems = isLive(channel, page, poolState.ledger)
-            ? poolState.ledger.replaceLive(ranked: ranked, pageSize: Self.appPageSize)
-            : poolState.ledger.commit(
-                page: page, ranked: ranked, pageSize: Self.appPageSize)
+        // Final commit: lesser cards (metadata-poor real videos kept)
+        // fill only after the full-coverage block; late full-coverage
+        // cards insert at the block's end, shifting lesser cards right.
+        let pageItems = poolState.ledger.commit(
+            page: page, ranked: ranked, pageSize: Self.appPageSize,
+            query: q)
         if page == 1 { poolState.ledger.isFrozen = true }
         rememberPool(poolKey, poolState)
 

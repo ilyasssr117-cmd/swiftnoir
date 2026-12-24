@@ -234,6 +234,7 @@ private struct AgeGateView: View {
 /// scroll and hides under the keyboard and pushed watch pages.
 private struct ShellView: View {
     @State private var tab: NoirTab = .home
+    @State private var visited: Set<NoirTab> = [.home]
     @State private var minimized = false
     @State private var keyboardUp = false
     @State private var paths: [NoirTab: [WatchRoute]] = [:]
@@ -243,7 +244,7 @@ private struct ShellView: View {
         ZStack(alignment: .bottom) {
             // Exactly one page visible/hit-testable; the rest stay
             // mounted offstage (state kept: scroll position, feeds).
-            ForEach(NoirTab.allCases, id: \.self) { t in
+            ForEach(NoirTab.allCases.filter { visited.contains($0) }, id: \.self) { t in
                 NavigationStack(path: pathBinding(t)) {
                     page(t)
                         .background(SwipeBackEnabler())
@@ -291,6 +292,7 @@ private struct ShellView: View {
 
     private func select(_ t: NoirTab) {
         if t == tab { return }
+        visited.insert(t)
         withAnimation(Motion.selectionSpring) { tab = t }
         AppDiagnostics.shared.record("Tab selected", details: [
             "tab": String(describing: t)

@@ -88,40 +88,35 @@ struct VideoThumb: View {
     @Environment(\.noirTabActive) private var tabActive
 
     var body: some View {
-        GeometryReader { geometry in
-            ZStack {
-                LinearGradient(
-                    colors: [Color(hex: 0x0A0A0B), Color(hex: 0x14070A)],
-                    startPoint: .topLeading, endPoint: .bottomTrailing)
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: geometry.size.width,
-                               height: geometry.size.height)
-                        .clipped()
-                        .opacity(finalImageOpacity)
-                        .transition(.opacity)
-                }
-                if image == nil {
-                    Image(systemName: failed ? "photo" : "play.rectangle.fill")
-                        .font(.system(size: 24, weight: .medium))
-                        .foregroundColor(N.red.opacity(failed ? 0.30 : 0.20))
-                }
+        ZStack {
+            LinearGradient(
+                colors: [Color(hex: 0x0A0A0B), Color(hex: 0x14070A)],
+                startPoint: .topLeading, endPoint: .bottomTrailing)
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .opacity(finalImageOpacity)
             }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-            .clipShape(RoundedRectangle(cornerRadius: N.rCard, style: .continuous))
+            if image == nil {
+                Image(systemName: failed ? "photo" : "play.rectangle.fill")
+                    .font(.system(size: 24, weight: .medium))
+                    .foregroundColor(N.red.opacity(failed ? 0.30 : 0.20))
+            }
         }
         .clipped()
-        .onDisappear {
-            // Cancelling the task releases the shared request subscription;
-            // clearing the decoded image avoids retaining RAM off-screen.
-            loadID = UUID()
-            image = nil
-            finalImageOpacity = 0
-        }
+        .clipShape(RoundedRectangle(cornerRadius: N.rCard, style: .continuous))
         .task(id: "\(video.thumb)|\(targetMaxPixel)|\(tabActive)") {
             guard tabActive else { return }
+            // Same-frame paint when the decoded poster is already in
+            // memory (scrolling back): no task restart, no crossfade.
+            if let hit = ImageCache.shared.peek(
+                url: video.thumb, targetMaxPixel: targetMaxPixel) {
+                image = hit
+                finalImageOpacity = 1
+                failed = false
+                return
+            }
             let requestID = UUID()
             loadID = requestID
             image = nil
@@ -139,7 +134,7 @@ struct VideoThumb: View {
                     image = loaded
                     finalImageOpacity = 1
                 } else {
-                    withAnimation(.easeOut(duration: 0.22)) {
+                    withAnimation(.easeOut(duration: 0.18)) {
                         image = loaded
                         finalImageOpacity = 1
                     }
@@ -279,11 +274,9 @@ struct VideoCard: View {
     var video: VideoItem
     var related: [VideoItem] = []
     var targetMaxPixel: Int = 600
-    @ObservedObject private var store = Store.shared
     @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .body) private var scaledCard: CGFloat = 13.5
-    @State private var appeared = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var progress: Double { Store.shared.progressOf(video) }
 
     var body: some View {
         NavigationLink(value: WatchRoute(video: video, related: related)) {
@@ -293,14 +286,13 @@ struct VideoCard: View {
                         .aspectRatio(16.0 / 9.0, contentMode: .fit)
                     DurationBadge(text: video.durationText)
                         .padding(6)
-                    if store.progressOf(video) > 0 {
+                    if progress > 0 {
                         VStack {
                             Spacer()
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
                                     Color.black.opacity(0.38)
-                                    N.red.frame(width: geo.size.width
-                                                * store.progressOf(video))
+                                    N.red.frame(width: geo.size.width * progress)
                                 }
                             }
                             .frame(height: 3)
@@ -329,14 +321,6 @@ struct VideoCard: View {
             }
         }
         .buttonStyle(TapStyle(pressedOpacity: 0.7))
-        .opacity(appeared ? 1 : 0)
-        .onAppear {
-            if reduceMotion {
-                appeared = true
-            } else {
-                withAnimation(.easeOut(duration: 0.22)) { appeared = true }
-            }
-        }
     }
 }
 
@@ -351,7 +335,11 @@ struct VideoGrid: View {
     @Environment(\.noirTabActive) private var tabActive
 
     var body: some View {
-        let shown = videos.filter { !$0.thumb.trimmingCharacters(in: .whitespaces).isEmpty }
+        var seenKeys = Set<String>()
+        let shown = videos.filter {
+            !$0.thumb.trimmingCharacters(in: .whitespaces).isEmpty
+                && seenKeys.insert($0.key).inserted
+        }
         let columns = videoGridColumns(
             innerWidth: UIScreen.main.bounds.width - Layout.margin * 2)
         let cellWidth = (UIScreen.main.bounds.width - Layout.margin * 2
@@ -360,14 +348,14 @@ struct VideoGrid: View {
         let targetPixels = min(NOIRResourceBudget.current.thumbnailMaxPixel,
                                Int(cellWidth * UIScreen.main.scale))
         LazyVGrid(columns: columns, spacing: 18) {
-            ForEach(shown.indices, id: \.self) { index in
+            ForEach(Array(shown.enumerated()), id: \.element.key) { index, _ in
                 let video = shown[index]
                 VideoCard(video: video, related: related ?? shown,
                           targetMaxPixel: targetPixels)
                     .task(id: "prefetch-\(video.key)-\(tabActive)") {
                         // One prefetch task per grid. Visible cells load
-                        // themselves; speculative posters are disabled on
-                        // iPhone XS so they cannot compete with visible cards.
+                        // themselves; speculative posters run at utility
+                        // priority behind the visible cards.
                         guard tabActive, index == 0 else { return }
                         let upcoming = Array(shown.dropFirst(1).prefix(
                             NOIRResourceBudget.current.thumbnailPrefetchCount))

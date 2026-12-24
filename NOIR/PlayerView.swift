@@ -312,7 +312,7 @@ final class PlayerModel: ObservableObject {
         // still adaptive after first frame; large forward buffers delay paint.
         item.preferredForwardBufferDuration = 1.5
         let newPlayer = AVPlayer(playerItem: item)
-        newPlayer.automaticallyWaitsToMinimizeStalling = true
+        newPlayer.automaticallyWaitsToMinimizeStalling = false
         // Install the player and start requesting media immediately. Do not
         // wait for AVPlayerItem.status before attaching the layer: status
         // readiness can take several seconds and was the old startup gate.
@@ -769,7 +769,9 @@ final class PlayerModel: ObservableObject {
         guard let player else { return }
         noteSeek()
         let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-        await player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        await player.seek(to: target,
+                          toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600),
+                          toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 600))
     }
 
     /// Double-tap seek shared by inline and fullscreen: left half

@@ -176,7 +176,7 @@ final class ImageCache: @unchecked Sendable {
     private let lock = NSLock()
     private var flights: [String: Flight] = [:]
     private var subscribers: [String: Set<UUID>] = [:]
-    private let maxObjects = NOIRResourceBudget.current.isLowMemory ? 64 : 100
+    private let maxObjects = NOIRResourceBudget.current.isLowMemory ? 96 : 128
     private let memoryCostLimit = NOIRResourceBudget.current.thumbnailMemoryBytes
     private let diskByteLimit = NOIRResourceBudget.current.thumbnailDiskBytes
     private let diskFileLimit = NOIRResourceBudget.current.thumbnailDiskFiles
@@ -228,6 +228,13 @@ final class ImageCache: @unchecked Sendable {
 
     private func cache(_ image: UIImage, key: String) {
         memory.setObject(image, forKey: key as NSString, cost: cost(image))
+    }
+
+    /// Synchronous memory-cache peek so a re-appearing cell can paint
+    /// in the same frame instead of restarting a task + crossfade.
+    func peek(url: String, targetMaxPixel: Int = 480) -> UIImage? {
+        let pixel = boundedPixel(targetMaxPixel)
+        return memory.object(forKey: cacheKey(url, maxPixel: pixel) as NSString)
     }
 
     func image(
