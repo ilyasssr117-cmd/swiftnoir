@@ -88,24 +88,35 @@ struct VideoThumb: View {
     @Environment(\.noirTabActive) private var tabActive
 
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [Color(hex: 0x0A0A0B), Color(hex: 0x14070A)],
-                startPoint: .topLeading, endPoint: .bottomTrailing)
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .opacity(finalImageOpacity)
+        // The container decides the size, never the image: a portrait
+        // poster in a ZStack used to impose its own tall height on the
+        // card (rows of mixed heights, content escaping the frame).
+        // Color.clear takes the proposed size; gradient, poster and
+        // icon are overlays, which cannot change that size, and the
+        // poster is clipped to it whatever its own aspect ratio is.
+        Color.clear
+            .overlay {
+                LinearGradient(
+                    colors: [Color(hex: 0x0A0A0B), Color(hex: 0x14070A)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing)
             }
-            if image == nil {
-                Image(systemName: failed ? "photo" : "play.rectangle.fill")
-                    .font(.system(size: 24, weight: .medium))
-                    .foregroundColor(N.red.opacity(failed ? 0.30 : 0.20))
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .opacity(finalImageOpacity)
+                }
             }
-        }
-        .clipped()
-        .clipShape(RoundedRectangle(cornerRadius: N.rCard, style: .continuous))
+            .overlay {
+                if image == nil {
+                    Image(systemName: failed ? "photo" : "play.rectangle.fill")
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundColor(N.red.opacity(failed ? 0.30 : 0.20))
+                }
+            }
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: N.rCard, style: .continuous))
         .task(id: "\(video.thumb)|\(targetMaxPixel)|\(tabActive)") {
             guard tabActive else { return }
             // Same-frame paint when the decoded poster is already in
@@ -275,7 +286,6 @@ struct VideoCard: View {
     var related: [VideoItem] = []
     var targetMaxPixel: Int = 600
     @Environment(\.colorScheme) private var colorScheme
-    @ScaledMetric(relativeTo: .body) private var scaledCard: CGFloat = 13.5
     private var progress: Double { Store.shared.progressOf(video) }
 
     var body: some View {
@@ -310,14 +320,14 @@ struct VideoCard: View {
                     .font(N.card)
                     .lineSpacing(N.cardLineSpacing)
                     .foregroundColor(N.text)
-                    .lineLimit(2)
+                    // Two lines, with the space for both always
+                    // reserved: every card is the same height and
+                    // rows align. (A hand-computed frame height
+                    // clipped line two into a one-line ellipsis.)
+                    .lineLimit(2, reservesSpace: true)
                     .truncationMode(.tail)
                     .multilineTextAlignment(.leading)
-                    // Exactly two title lines reserved at the card
-                    // font's own size/line-height, so one-line and
-                    // two-line titles align row to row.
-                    .frame(height: scaledCard * N.cardLineHeight * 2,
-                           alignment: .topLeading)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
             }
         }
         .buttonStyle(TapStyle(pressedOpacity: 0.7))
@@ -498,10 +508,15 @@ struct SkeletonGrid: View {
                     RoundedRectangle(cornerRadius: N.rCard, style: .continuous)
                         .fill(placeholderGradient)
                         .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                    Spacer().frame(height: 10)
-                    bar(0.92)
-                    Spacer().frame(height: 7)
-                    bar(0.55)
+                    // Same total height as a real card's title block
+                    // (8 + two reserved lines), so nothing jumps
+                    // when results replace the skeleton.
+                    VStack(alignment: .leading, spacing: 9) {
+                        bar(0.92)
+                        bar(0.55)
+                    }
+                    .padding(.top, 10)
+                    .frame(height: 8 + 34, alignment: .top)
                 }
             }
         }

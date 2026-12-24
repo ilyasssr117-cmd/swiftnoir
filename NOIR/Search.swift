@@ -86,7 +86,7 @@ struct PageLedger {
         guard page >= 1, page <= Self.maxPages, pageSize > 0 else { return [] }
         func isBlock(_ v: VideoItem) -> Bool {
             !query.isEmpty
-                && SearchParser.admissionTier(v, query: query) == 0
+                && SearchParser.blockMatch(v, query: query)
         }
         let flat = Array(pages.joined())
         let candidates = unseen(ranked).filter(accept)
@@ -531,6 +531,32 @@ enum SearchParser {
         [v.title, v.channel, urlSearchText(v.url), v.tags]
     }
 
+    /// One-typo tolerance so a single wrong letter ("baca" for "beca")
+    /// does not collapse every real result to weak partial evidence.
+    /// Bounded: edit distance 1 for words of 4+, 2 only for 8+. True
+    /// gibberish is nowhere near any real token at that distance, so it
+    /// still admits nothing.
+    static func fuzzyToken(_ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        let limit = min(a.count, b.count) >= 8 ? 2
+            : (min(a.count, b.count) >= 4 ? 1 : 0)
+        guard limit > 0, abs(a.count - b.count) <= limit else { return false }
+        let x = Array(a), y = Array(b)
+        var prev = Array(0...y.count)
+        for i in 1...x.count {
+            var cur = [i] + Array(repeating: 0, count: y.count)
+            var rowMin = cur[0]
+            for j in 1...y.count {
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1,
+                             prev[j - 1] + (x[i - 1] == y[j - 1] ? 0 : 1))
+                rowMin = min(rowMin, cur[j])
+            }
+            if rowMin > limit { return false }
+            prev = cur
+        }
+        return prev[y.count] <= limit
+    }
+
     private static func tokenHit(_ wanted: String, in available: Set<String>) -> Bool {
         if available.contains(wanted) { return true }
         if wanted == "feet" && available.contains("foot") { return true }
@@ -538,7 +564,10 @@ enum SearchParser {
         // Sites concatenate performer names and append common suffixes.
         // Only token edges count; buried substrings are not evidence.
         if wanted.count >= 4 {
-            return available.contains { $0.hasPrefix(wanted) || $0.hasSuffix(wanted) }
+            return available.contains {
+                $0.hasPrefix(wanted) || $0.hasSuffix(wanted)
+                    || fuzzyToken(wanted, $0)
+            }
         }
         return false
     }
@@ -556,11 +585,12 @@ enum SearchParser {
         }
         if ft.count >= qTokens.count {
             for start in 0...(ft.count - qTokens.count) {
-                if Array(ft[start..<(start + qTokens.count)]) == qTokens { return true }
+                if zip(ft[start..<(start + qTokens.count)], qTokens)
+                    .allSatisfy({ fuzzyToken($0, $1) }) { return true }
             }
         }
         // Some sites render a full performer name as one concatenated slug.
-        return ft.contains(qNorm)
+        return ft.contains { $0 == qNorm || fuzzyToken($0, qNorm) }
     }
 
     static func anySignal(_ field: String, _ qTokens: [String]) -> Bool {
@@ -621,7 +651,9 @@ enum SearchParser {
         let titleTokens = tokens(v.title)
         let given = q[0]
         let surname = q[q.count - 1]
-        guard titleTokens.contains(surname), !titleTokens.contains(given) else {
+        let titleSet = Set(titleTokens)
+        guard tokenHit(surname, in: titleSet),
+              !tokenHit(given, in: titleSet) else {
             return false
         }
         // A complete performer name in channel, URL or tags is authoritative
@@ -647,8 +679,18 @@ enum SearchParser {
         let tagsExact = fullMatch(v.tags, q, q.joined())
         let consensus = sourcesCount <= 1 ? 0 : min(12, (sourcesCount - 1) * 3)
         let trustBonus = Int((4 * min(1.0, max(0.0, trust ?? sourceTrust(v.url)))).rounded())
+        // Partial signal strength: the name evidenced in channel/tags/URL
+        // (performer identity) outranks one generic word in a stranger's
+        // title, even when the title itself carries no name.
+        let channelHits = q.filter { tokenHit($0, in: Set(tokens(v.channel))) }.count
+        let tagsHits = q.filter { tokenHit($0, in: Set(tokens(v.tags))) }.count
+        let urlHits = q.filter {
+            tokenHit($0, in: Set(tokens(urlSearchText(v.url))))
+        }.count
+        let titleHits = q.filter { tokenHit($0, in: Set(tokens(v.title))) }.count
         let fieldBonus = (titleExact ? 8 : 0) + (channelExact ? 10 : 0)
             + (urlExact ? 6 : 0) + (tagsExact ? 6 : 0)
+            + channelHits * 6 + tagsHits * 4 + urlHits * 4 + titleHits * 2
         let conflictPenalty = surnameConflict(v, query: query) ? 60 : 0
         let base = admissionTier == 0 ? 100 : (termCoverage(v, query: query) > 0 ? 50 : 20)
         return (exact ? max(100, base) : base) + fieldBonus + consensus + trustBonus
@@ -753,6 +795,21 @@ enum SearchParser {
     /// Early progressive paint is limited to these.
     static func strongMatch(_ v: VideoItem, query: String) -> Bool {
         exactFullName(v, query: query) && !surnameConflict(v, query: query)
+    }
+
+    /// Membership in the contiguous leading block. Full coverage is the
+    /// core; a strong identity signal also belongs: the given name (first
+    /// query term) evidenced in channel or tags — the performer herself —
+    /// even if her name is absent from the title and the generic surname
+    /// term is missing. A lone generic word in a stranger's title is not
+    /// block material.
+    static func blockMatch(_ v: VideoItem, query: String) -> Bool {
+        if admissionTier(v, query: query) == 0 { return true }
+        let q = uniqueTokens(query)
+        guard q.count >= 2, termCoverage(v, query: query) > 0,
+              !surnameConflict(v, query: query) else { return false }
+        let identity = Set(tokens(v.channel) + tokens(v.tags))
+        return tokenHit(q[0], in: identity)
     }
 
     static func relevant(_ v: VideoItem, query: String) -> Bool {
@@ -2282,10 +2339,10 @@ final class SearchEngine: @unchecked Sendable {
             query: query,
             accept: released
                 ? { _ in true }
-                : { SearchParser.admissionTier($0, query: query) == 0 })
+                : { SearchParser.blockMatch($0, query: query) })
         guard !pageItems.isEmpty, pageItems.map({ $0.key }) != before else { return false }
         onHasNext?(!pool.hasMoreHosts.isEmpty || !pool.ledger.unseen(ranked).isEmpty)
-        rememberPool("search-pool-v10|\(query.lowercased())", pool)
+        rememberPool("search-pool-v11|\(query.lowercased())", pool)
         yield(pageItems)
         return true
     }
@@ -2427,8 +2484,8 @@ final class SearchEngine: @unchecked Sendable {
         }
 
         let normalized = q.lowercased()
-        let poolKey = "search-pool-v10|\(normalized)"
-        let pageKey = "search-v10|\(normalized)#\(page)"
+        let poolKey = "search-pool-v11|\(normalized)"
+        let pageKey = "search-v11|\(normalized)#\(page)"
 
         // App-page changes for the same query share a generation. A genuinely
         // different query advances it and cancels only the obsolete query's
@@ -2464,7 +2521,7 @@ final class SearchEngine: @unchecked Sendable {
         // Restore committed pages if the in-memory pool was evicted.
         if page > 1 && poolState.ledger.pages.count < page - 1 {
             for number in (poolState.ledger.pages.count + 1)..<page {
-                let key = "search-v10|\(normalized)#\(number)"
+                let key = "search-v11|\(normalized)#\(number)"
                 var entry = cached(key)
                 if entry == nil, let disk = await DiskCache.read(key: key) {
                     if isStale(channel, gen) { return }
@@ -2577,7 +2634,7 @@ final class SearchEngine: @unchecked Sendable {
                 + poolState.ledger.unseen(ranked).count < Self.appPageSize
                || (poolState.ledger.items(page).isEmpty
                    && !poolState.ledger.unseen(ranked).contains {
-                       SearchParser.admissionTier($0, query: q) == 0
+                       SearchParser.blockMatch($0, query: q)
                    })),
               !(shownCached && Date().timeIntervalSince(searchStartedAt)
                 >= Self.softSearchDeadline),

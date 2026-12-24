@@ -945,6 +945,34 @@ check("real thin-metadata video kept", !SearchParser.isAdCard(
     title: "Prii Feet worship", url: "https://example.com/video/3",
     thumb: "https://example.com/t.jpg"))
 
+
+// Typo tolerance + strong identity signal (general, any query).
+do {
+    func u(_ n: String) -> String { "https://typo.example/\(n)" }
+    // One wrong letter still finds the real name, ranked first.
+    let real = v("Beca Barbie all about Beca", url: u("real"))
+    let generic = v("Hot Viking Barbie naked", url: u("generic"))
+    let ranked = SearchParser.rankBatch([generic, real], query: "baca barbie")
+    eq("L one-typo name ranks first", ranked.first?.key, real.key)
+    check("L one-typo is block", SearchParser.blockMatch(real, query: "baca barbie"))
+    check("L generic word alone is not block",
+          !SearchParser.blockMatch(generic, query: "baca barbie"))
+    // Strong channel signal, no name in title, beats weak title partial.
+    let channelStrong = v("All about her", url: u("chan"), channel: "Beca Barbie")
+    let weak = v("Barbie dress try on", url: u("weak"))
+    let ranked2 = SearchParser.rankBatch([weak, channelStrong], query: "baca barbie")
+    eq("M channel-strong beats weak partial", ranked2.first?.key, channelStrong.key)
+    // Given name in tags only (surname absent) is still block material.
+    let tagsOnly = v("Spa day vlog", url: u("tags"), tags: "beca")
+    check("M tags identity is block",
+          SearchParser.blockMatch(tagsOnly, query: "baca barbie"))
+    // Gibberish stays zero even with fuzzy matching.
+    eq("N gibberish still zero", SearchParser.rankBatch(
+        [real, generic, channelStrong], query: "jakaojenensuuzgqqa").count, 0)
+    eq("N near-gibberish two words zero", SearchParser.rankBatch(
+        [real, generic], query: "zzqxv wqplm").count, 0)
+}
+
 print("\(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)
 
