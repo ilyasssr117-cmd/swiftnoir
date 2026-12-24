@@ -83,9 +83,17 @@ struct SearchView: View {
         .onChange(of: tabActive) { active in
             if !active {
                 loadTask?.cancel()
+                loadTask = nil
                 debounceTask?.cancel()
-            } else if searched && !query.isEmpty && !donePages.contains(page) {
-                search(query, page: page)
+                debounceTask = nil
+                loading = false
+            } else {
+                let trimmed = text.trimmingCharacters(in: .whitespaces)
+                if trimmed.count >= Self.minLength && trimmed != query {
+                    search(trimmed, page: 1)
+                } else if searched && !query.isEmpty && !donePages.contains(page) {
+                    search(query, page: page)
+                }
             }
         }
     }
