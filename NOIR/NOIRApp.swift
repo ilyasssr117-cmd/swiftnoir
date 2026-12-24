@@ -284,6 +284,9 @@ private struct ShellView: View {
     private func select(_ t: NoirTab) {
         if t == tab { return }
         withAnimation(Motion.selectionSpring) { tab = t }
+        AppDiagnostics.shared.record("Tab selected", details: [
+            "tab": String(describing: t)
+        ])
         Haptics.play(.selection)
         minimized = false
     }
