@@ -1516,7 +1516,8 @@ final class SearchEngine: @unchecked Sendable {
         fillWork.forEach { $0.cancel() }
     }
 
-    private func isStale(_ channel: String, _ gen: Int) -> Bool {        lock.lock(); defer { lock.unlock() }
+    private func isStale(_ channel: String, _ gen: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
         return gens[channel] != gen
     }
 
