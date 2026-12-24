@@ -10,6 +10,17 @@ permissions:
   contents: write
 
 jobs:
+  logic-tests:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run logic harness
+        run: |
+          xcrun swiftc -Onone -parse-as-library -o /tmp/harness \
+            NOIR/Models.swift NOIR/Sources.swift NOIR/Net.swift \
+            NOIR/Search.swift scripts/logic_harness.swift
+          /tmp/harness
+
   build-ios:
     strategy:
       fail-fast: false
