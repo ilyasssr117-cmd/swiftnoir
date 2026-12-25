@@ -43,6 +43,7 @@ struct WatchView: View {
                         surface
                             .aspectRatio(16 / 9, contentMode: .fit)
                             .background(Color.black)
+                            .clipShape(Rectangle())
                         Text(video.title)
                             .font(N.scaled(16, weight: .semibold))
                             .tracking(-0.3)

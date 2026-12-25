@@ -2626,7 +2626,7 @@ final class SearchEngine: @unchecked Sendable {
         guard !pageItems.isEmpty, pageItems.map({ $0.key }) != before else { return false }
         // From the first yield, shown cards keep their places.
         pool.ledger.isFrozen = true
-        onHasNext?(!pool.hasMoreHosts.isEmpty || !pool.ledger.unseen(ranked).isEmpty)
+        onHasNext?(pool.ledger.pages.count > page || !pool.ledger.unseen(ranked).isEmpty)
         rememberPool("search-pool-v11|\(query.lowercased())", pool)
         yield(pageItems)
         return true
@@ -2968,9 +2968,11 @@ final class SearchEngine: @unchecked Sendable {
         if page == 1 { poolState.ledger.isFrozen = true }
         rememberPool(poolKey, poolState)
 
+        // hasMoreHosts alone must not invent a page: sufalia showed a
+        // page 3 that was empty because hosts still had native pages
+        // but no real results left.
         onHasNext?(poolState.ledger.pages.count > page
-            || !poolState.ledger.unseen(ranked).isEmpty
-            || !poolState.hasMoreHosts.isEmpty)
+            || !poolState.ledger.unseen(ranked).isEmpty)
 
         if !pageItems.isEmpty {
             remember(pageKey, pageItems)
