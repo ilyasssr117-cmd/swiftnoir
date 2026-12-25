@@ -789,10 +789,7 @@ enum SearchParser {
 
     /// Stable video identity for cross-source consensus/deduplication.
     static func identityKey(_ v: VideoItem) -> String {
-        // Title alone: the same video re-uploaded across sources often
-        // carries a slightly different duration, which let duplicates
-        // onto later pages (prii feet phone test).
-        if !v.titleKey.isEmpty { return v.titleKey }
+        if !v.titleKey.isEmpty { return "\(v.titleKey)|\(v.seconds)" }
         return v.key
     }
 
@@ -850,12 +847,23 @@ enum SearchParser {
             let distinctive = qTokens.filter { !conceptWords.contains($0) }
             if !distinctive.isEmpty, distinctive.count < qTokens.count,
                eligible.contains(where: { $0.1 == 0 }) {
+                let stopwords: Set<String> = ["only", "here", "video",
+                    "scene", "session", "clip", "the", "and", "with",
+                    "fetish", "worship", "foot", "feet"]
                 eligible.removeAll { row in
-                    row.1 > 0 && !distinctive.contains { token in
-                        evidenceFields(row.2).contains {
-                            tokenHit(token, in: Set(tokens($0)))
-                        }
+                    guard row.1 > 0,
+                          !blockMatch(row.2, query: q, intent: intent),
+                          !distinctive.contains(where: { token in
+                              evidenceFields(row.2).contains {
+                                  tokenHit(token, in: Set(tokens($0)))
+                              }
+                          }) else { return false }
+                    // A generic concept-only title with no other
+                    // name-like token is a partial, not a stranger.
+                    let others = tokens(row.2.title).filter {
+                        !conceptWords.contains($0) && !stopwords.contains($0)
                     }
+                    return !others.isEmpty
                 }
             }
         }

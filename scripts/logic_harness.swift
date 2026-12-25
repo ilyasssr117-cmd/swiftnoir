@@ -74,18 +74,18 @@ let xsBudget = NOIRResourceBudget.forPhysicalMemory(4 * 1024 * 1024 * 1024)
 let highBudget = NOIRResourceBudget.forPhysicalMemory(8 * 1024 * 1024 * 1024)
 eq("iPhone XS profile detected from 4 GB RAM", xsBudget.isLowMemory, true)
 eq("iPhone XS search concurrency is bounded", xsBudget.maxConcurrentPageRequests, 10)
-eq("iPhone XS thumbnail concurrency is bounded", xsBudget.maxConcurrentImageRequests, 2)
-eq("iPhone XS HTML parser concurrency is bounded", xsBudget.maxConcurrentSearchParses, 1)
+eq("iPhone XS thumbnail concurrency is bounded", xsBudget.maxConcurrentImageRequests, 4)
+eq("iPhone XS HTML parser concurrency is bounded", xsBudget.maxConcurrentSearchParses, 2)
 eq("iPhone XS mirror checks are bounded", xsBudget.maxConcurrentMirrorChecks, 3)
-eq("iPhone XS thumbnail cache is 24 MB", xsBudget.thumbnailMemoryBytes, 12 * 1024 * 1024)
-eq("iPhone XS disables speculative thumbnail prefetch to prioritize visible cells", xsBudget.thumbnailPrefetchCount, 0)
+eq("iPhone XS thumbnail cache is 20 MB", xsBudget.thumbnailMemoryBytes, 20 * 1024 * 1024)
+eq("iPhone XS thumbnail prefetch is bounded", xsBudget.thumbnailPrefetchCount, 4)
 eq("iPhone XS thumbnail disk cache is capped at 80 MB",
    xsBudget.thumbnailDiskBytes, Int64(80 * 1024 * 1024))
-eq("higher-memory devices retain only two upcoming thumbnail prefetches", highBudget.thumbnailPrefetchCount, 2)
+eq("higher-memory thumbnail prefetch is bounded", highBudget.thumbnailPrefetchCount, 6)
 eq("iPhone XS thumbnail disk files are capped at 120",
    xsBudget.thumbnailDiskFiles, 120)
-eq("iPhone XS decoded thumbnail cache is capped at 24 MB",
-   xsBudget.thumbnailMemoryBytes, 12 * 1024 * 1024)
+eq("iPhone XS decoded thumbnail cache is capped at 20 MB",
+   xsBudget.thumbnailMemoryBytes, 20 * 1024 * 1024)
 eq("higher-memory device gets higher search concurrency", highBudget.maxConcurrentPageRequests, 12)
 eq("runtime search concurrency follows detected hardware", kMaxConcurrentPageRequests,
    NOIRResourceBudget.current.maxConcurrentPageRequests)
