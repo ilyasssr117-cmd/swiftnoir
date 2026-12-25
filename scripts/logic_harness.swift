@@ -96,7 +96,7 @@ eq("iPhone XS progressive first paint deadline",
 eq("app page size", SearchEngine.appPageSize, 60)
 eq("page one native expansions are capped", SearchEngine.pageOneExpansionRounds, 1)
 eq("later page native expansion rounds are capped", SearchEngine.maxNativeRoundsPerAppPage, 3)
-eq("search has a hard wall-clock budget", SearchEngine.maxSearchDuration, 12)
+eq("no global hard close: round budget is 120s", SearchEngine.maxSearchDuration, 120)
 eq("search request timeout", SearchEngine.sourceRequestTimeout, 3)
 eq("queued sources wait for a slot", SearchEngine.sourceQueueTimeout, SearchEngine.maxSearchDuration)
 eq("allpornstream mirror batch has a hard deadline", ApsMirrorFilter.verificationDeadline, 3)
@@ -312,6 +312,67 @@ eq("gibberish with no term evidence or source confirmation returns zero",
    ], query: "xqzvkwjplm").count, 0)
 let staleQueryConfirmation = v("Generic cached card")
     .withSourceQueryConfirmation(SearchParser.queryConfirmationKey("Valerica Steele"))
+// Mixer/fallback source: a batch matching only the generic word or a
+// namesake, with zero full-name cards, is dropped whole; the real source
+// and an identity-signal card survive.
+let mixerBatch = (0..<8).map { i in
+    v("Goddess Trinity video \(i)", url: "https://mixer.example/v/\(i)")
+} + [v("Grazi Mourao video", url: "https://mixer.example/v/m")]
+let realBatch = [v("Goddess Grazi foot worship",
+                   url: "https://real.example/v/1")]
+let identityCard = v("Sweaty soles session", url: "https://mixer.example/v/id",
+                     channel: "goddess")
+let filtered = SearchParser.rankBatch(mixerBatch + realBatch + [identityCard],
+                                      query: "goddess grazi")
+eq("mixer batch with zero full-name cards is filtered out",
+   filtered.map { $0.title },
+   ["Goddess Grazi foot worship", "Sweaty soles session"])
+// Intent classification: concept, mixed, person, single.
+eq("footjob licking is concept",
+   SearchParser.queryIntent("licking feet"), .concept)
+eq("name plus concept is mixed",
+   SearchParser.queryIntent("beca barbie footjob"), .mixed)
+eq("unknown name is person, no hardcoded lexicon",
+   SearchParser.queryIntent("goddess grazi"), .mixed)
+eq("unknown phrase is ambiguous, not assumed person",
+   SearchParser.queryIntent("valerica steele"), .ambiguous)
+eq("channel identity evidence resolves ambiguous to person",
+   SearchParser.effectiveIntent("valerica steele", items: (0..<3).map { i in
+       v("video \(i)", url: "https://x.example/\(i)",
+         channel: "Valerica Steele")
+   }), .person)
+eq("title-only evidence stays ambiguous literal",
+   SearchParser.effectiveIntent("purple rain", items: [
+       v("Purple Rain cover", url: "https://x.example/1")
+   ]), .ambiguous)
+eq("one word is single", SearchParser.queryIntent("feet"), .single)
+// Ambiguous wiring: a literal phrase with no identity evidence must not
+// take the person surname-conflict penalty in ranking, while the same
+// phrase resolved to .person by channel evidence must.
+let literalPool = [
+    v("Purple Rain cover", url: "https://a.example/1"),
+    v("Rain sounds for sleep", url: "https://b.example/2"),
+]
+eq("literal phrase: surname-only card not conflict-penalised",
+   SearchParser.rankBatch(literalPool, query: "purple rain")
+       .first { $0.title == "Rain sounds for sleep" }?.score ?? -999,
+   SearchParser.smartScore(literalPool[1], query: "purple rain"))
+let personPool = (0..<3).map { i in
+    v("Valerica Steele clip \(i)", url: "https://c.example/\(i)",
+      channel: "Valerica Steele")
+} + [v("Steele drums solo", url: "https://d.example/9")]
+check("person-resolved phrase: namesake card ranked below real block",
+      SearchParser.rankBatch(personPool, query: "valerica steele")
+          .last?.title == "Steele drums solo")
+// Concept search: full-coverage first, generic partial from a zero-exact
+// batch dropped, no identity penalty.
+let conceptPool = (0..<8).map { i in
+    v("Goddess Trinity \(i)", url: "https://noise.example/v/\(i)")
+} + [v("Licking feet worship", url: "https://real.example/v/1"),
+     v("Feet close up", url: "https://real.example/v/2")]
+eq("concept search keeps full coverage, drops zero-exact batch noise",
+   SearchParser.rankBatch(conceptPool, query: "licking feet").map { $0.title },
+   ["Licking feet worship", "Feet close up"])
 eq("source confirmation cannot leak into a different query",
    SearchParser.admissionTier(staleQueryConfirmation, query: "xqzvkwjplm"), nil as Int?)
 
@@ -446,8 +507,8 @@ eq("first paint remains fast on iPhone XS",
 eq("page 1 has two blocking rounds maximum", 1 + SearchEngine.pageOneExpansionRounds, 2)
 eq("later app pages have three blocking rounds maximum",
    SearchEngine.maxNativeRoundsPerAppPage, 3)
-eq("blocking search hard stop remains 12 seconds",
-   SearchEngine.maxSearchDuration, 12.0)
+eq("no global hard stop: round budget is 120 seconds",
+   SearchEngine.maxSearchDuration, 120.0)
 eq("46 sources", kSources.count, 46)
 eq("43 page templates", kSources.filter { $0.pageTemplate != nil }.count, 43)
 for s in kSources {

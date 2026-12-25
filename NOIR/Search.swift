@@ -598,9 +598,64 @@ enum SearchParser {
         return qTokens.contains { tokenHit($0, in: available) }
     }
 
+    /// Query intent: not every search is a performer name. Concept words
+    /// (acts/body/general) carry no identity; a query made only of them is
+    /// a concept search, concept + other words is mixed, anything else is
+    /// treated as a person/literal name learned from the results
+    /// themselves — no hardcoded performer lexicon.
+    enum QueryIntent { case person, concept, mixed, single, ambiguous }
+    static let conceptWords: Set<String> = [
+        "feet", "foot", "toes", "soles", "sole", "footjob", "footjobs",
+        "licking", "lick", "spit", "spitting", "pegging", "ass", "big",
+        "socks", "sock", "heels", "shoes", "dirty", "cleaning", "worship",
+        "trampling", "facesitting", "goddess", "barbie", "milf", "latina",
+        "blonde", "brunette", "ebony", "asian", "arab", "moroccan",
+        "gym", "yoga", "massage", "pedicure", "nails", "barefoot",
+        "stockings", "pantyhose", "boots", "sneakers", "sandals",
+        "lesbian", "threesome", "solo", "masturbation", "orgasm",
+        "creampie", "blowjob", "handjob", "titjob", "anal", "vaginal",
+        "deepthroat", "facial", "cumshot", "squirt", "joi", "femdom",
+        "findom", "slave", "humiliation", "cuckold", "hotwife", "wife",
+        "mom", "stepmom", "sister", "stepsister", "teen", "young",
+        "mature", "old", "hairy", "shaved", "tattoo", "piercing",
+        "pregnant", "lactating", "public", "outdoor", "beach", "pool",
+        "shower", "bath", "bedroom", "kitchen", "office", "car",
+    ]
+    static func queryIntent(_ query: String) -> QueryIntent {
+        let q = uniqueTokens(query)
+        if q.count <= 1 { return .single }
+        let concepts = q.filter { conceptWords.contains($0) }.count
+        if concepts == q.count { return .concept }
+        if concepts > 0 { return .mixed }
+        // Unknown multi-word phrase: do NOT assume a person. It stays
+        // ambiguous until the results themselves prove an interpretation
+        // (exact phrase repeated in channels = person-like; exact phrase
+        // in titles/tags only = literal phrase).
+        return .ambiguous
+    }
+
+    /// Resolve an ambiguous query from batch evidence: the exact phrase
+    /// appearing as a channel/performer identity across sources means a
+    /// person; exact phrase only in titles/tags means a literal phrase.
+    static func effectiveIntent(_ query: String,
+                                items: [VideoItem]) -> QueryIntent {
+        let base = queryIntent(query)
+        guard base == .ambiguous else { return base }
+        let q = uniqueTokens(query)
+        let identity = items.filter {
+            fullMatch($0.channel, q, q.joined())
+                || fullMatch($0.tags, q, q.joined())
+        }.count
+        return identity >= 3 ? .person : .ambiguous
+    }
+
     /// Hosts documented by the existing app as returning generic fallback
     /// lists. The per-source rule now lives beside each source definition.
-    static let randomFallbackHosts: Set<String> = ["sheeshfans.com", "thepornbang.com"]
+    static let randomFallbackHosts: Set<String> = [
+        "sheeshfans.com", "thepornbang.com", "ultrathots.com", "thothd.com",
+        "hornyfans.to", "pornone.com", "x-tg.tube", "tsthots.com",
+        "xxbrits.com", "ifuqyou.com", "tnaflix.com", "thotslife.com",
+    ]
 
     /// Playback trust is deliberately a small tie-breaker only.
     static func sourceTrust(_ url: String) -> Double {
@@ -645,7 +700,14 @@ enum SearchParser {
         return !q.isEmpty && fullMatch(v.title, q, q.joined())
     }
 
-    private static func surnameConflict(_ v: VideoItem, query: String) -> Bool {
+    private static func surnameConflict(_ v: VideoItem, query: String,
+                                        intent: QueryIntent? = nil) -> Bool {
+        // Concept and unresolved-ambiguous (literal phrase) searches
+        // have no identity to conflict with. An ambiguous phrase only
+        // earns identity penalties once batch evidence resolves it to
+        // .person via effectiveIntent — see rankBatch.
+        let resolved = intent ?? queryIntent(query)
+        if resolved == .concept || resolved == .ambiguous { return false }
         let q = uniqueTokens(query)
         guard q.count >= 2 else { return false }
         let titleTokens = tokens(v.title)
@@ -668,7 +730,8 @@ enum SearchParser {
     /// Consensus and trust remain small tie-breakers.
     static func smartScore(_ v: VideoItem, query: String,
                            sourcesCount: Int = 1,
-                           trust: Double? = nil) -> Int {
+                           trust: Double? = nil,
+                           intent: QueryIntent? = nil) -> Int {
         let q = uniqueTokens(query)
         guard !q.isEmpty else { return 0 }
         guard let admissionTier = admissionTier(v, query: query) else { return -100 }
@@ -691,7 +754,7 @@ enum SearchParser {
         let fieldBonus = (titleExact ? 8 : 0) + (channelExact ? 10 : 0)
             + (urlExact ? 6 : 0) + (tagsExact ? 6 : 0)
             + channelHits * 6 + tagsHits * 4 + urlHits * 4 + titleHits * 2
-        let conflictPenalty = surnameConflict(v, query: query) ? 60 : 0
+        let conflictPenalty = surnameConflict(v, query: query, intent: intent) ? 60 : 0
         let base = admissionTier == 0 ? 100 : (termCoverage(v, query: query) > 0 ? 50 : 20)
         return (exact ? max(100, base) : base) + fieldBonus + consensus + trustBonus
             - conflictPenalty
@@ -747,10 +810,33 @@ enum SearchParser {
                           countsOverride: [String: Int]? = nil) -> [VideoItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty { return [] }
-        let eligible = items.enumerated().compactMap { index, item
+        // Resolve the intent once from the whole pool's evidence, so an
+        // unknown phrase is treated as a person only when channels/tags
+        // prove it, and as a literal phrase otherwise.
+        let intent = effectiveIntent(q, items: items)
+        var eligible = items.enumerated().compactMap { index, item
             -> (Int, Int, VideoItem)? in
             guard let tier = admissionTier(item, query: q) else { return nil }
             return (index, tier, item)
+        }
+        // Per-source fallback filter (HAR evidence 2026-12-25): mixer and
+        // random-fallback sources answer a name search with dozens of
+        // cards matching one generic word ("goddess", "barbie") or a
+        // namesake, and zero cards carrying the full name. When a host
+        // contributes a real batch with no Tier 0 card at all, its
+        // partial-only cards are that noise and are dropped. A card whose
+        // channel/tags carry the given name (performer identity) survives.
+        if uniqueTokens(q).count >= 2 {
+            var byHost: [String: [(Int, Int, VideoItem)]] = [:]
+            for row in eligible { byHost[hostOf(row.2.url), default: []].append(row) }
+            var drop = Set<Int>()
+            for (_, rows) in byHost where rows.count >= 6
+                && !rows.contains(where: { $0.1 == 0 }) {
+                for row in rows where row.1 > 0 && !blockMatch(row.2, query: q, intent: intent) {
+                    drop.insert(row.0)
+                }
+            }
+            if !drop.isEmpty { eligible.removeAll { drop.contains($0.0) } }
         }
         let counts = countsOverride ?? consensusCounts(eligible.map { $0.2 })
         // Never tokenize inside the sort comparator: that allocated
@@ -761,14 +847,33 @@ enum SearchParser {
             let exact, conflict, title: Bool
             let tie: String
         }
+        // Per-search source quality: a host whose batch is mostly exact
+        // outranks one with a single exact card buried in noise. Judged
+        // fresh every search, never a fixed host verdict.
+        var hostTotal: [String: Int] = [:]
+        var hostExact: [String: Int] = [:]
+        for row in eligible {
+            let h = hostOf(row.2.url)
+            hostTotal[h, default: 0] += 1
+            if row.1 == 0 { hostExact[h, default: 0] += 1 }
+        }
+        func sourceBonus(_ v: VideoItem) -> Int {
+            let h = hostOf(v.url)
+            let total = hostTotal[h] ?? 0
+            guard total >= 6 else { return 0 }
+            let ratio = Double(hostExact[h] ?? 0) / Double(total)
+            return Int((ratio * 10).rounded()) - (ratio == 0 ? 5 : 0)
+        }
         let rows: [Row] = eligible.map { _, tier, v in
             noirPool { () -> Row in
                 let item = v.withScore(smartScore(
-                    v, query: q, sourcesCount: counts[identityKey(v)] ?? 1))
+                    v, query: q, sourcesCount: counts[identityKey(v)] ?? 1,
+                    intent: intent)
+                    + sourceBonus(v))
                 return Row(item: item, tier: tier,
                            coverage: termCoverage(v, query: q),
                            exact: exactFullName(v, query: q),
-                           conflict: surnameConflict(v, query: q),
+                           conflict: surnameConflict(v, query: q, intent: intent),
                            title: exactInTitle(v, query: q),
                            tie: stableTie(v.url))
             }
@@ -803,11 +908,15 @@ enum SearchParser {
     /// even if her name is absent from the title and the generic surname
     /// term is missing. A lone generic word in a stranger's title is not
     /// block material.
-    static func blockMatch(_ v: VideoItem, query: String) -> Bool {
+    static func blockMatch(_ v: VideoItem, query: String,
+                           intent: QueryIntent? = nil) -> Bool {
         if admissionTier(v, query: query) == 0 { return true }
+        let resolved = intent ?? queryIntent(query)
+        if resolved == .concept || resolved == .ambiguous { return false }
         let q = uniqueTokens(query)
         guard q.count >= 2, termCoverage(v, query: query) > 0,
-              !surnameConflict(v, query: query) else { return false }
+              !surnameConflict(v, query: query, intent: resolved)
+        else { return false }
         let identity = Set(tokens(v.channel) + tokens(v.tags))
         return tokenHit(q[0], in: identity)
     }
@@ -1698,8 +1807,11 @@ final class SearchEngine: @unchecked Sendable {
     // On 4 GB devices, HTML parsing is serialized to protect memory.
     // Give that single parser enough queue time to visit the full source sweep;
     // otherwise later sources time out before they are ever parsed.
-    static let maxSearchDuration: TimeInterval =
-        NOIRResourceBudget.current.isLowMemory ? 20 : 12
+    /// No global hard close: this bounds only how long one round may
+    /// block painting. Slow sources keep running in the background and
+    /// their results append to the tail; per-source timeouts bound each
+    /// request, never the whole search.
+    static let maxSearchDuration: TimeInterval = 120
     static let sourceRequestTimeout: TimeInterval = 3
     static let sourceQueueTimeout: TimeInterval = maxSearchDuration
     /// Once something is painted, stop blocking here; tasks keep running.
