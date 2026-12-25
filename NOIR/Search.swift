@@ -67,6 +67,8 @@ struct PageLedger {
     mutating func seed(page: Int, items: [VideoItem]) {
         guard page == pages.count + 1, page <= Self.maxPages, !items.isEmpty else { return }
         pages.append(items)
+        // Restored pages were shown before: never re-rank them.
+        isFrozen = true
     }
 
     /// Merge newly ranked cards into the committed sequence while
@@ -89,6 +91,26 @@ struct PageLedger {
                 && SearchParser.blockMatch(v, query: query)
         }
         let flat = Array(pages.joined())
+        if isFrozen {
+            // Shown pages never change: late cards append to the tail,
+            // only enough to fill the requested page, block cards first
+            // so a late full-coverage card precedes lesser ones.
+            let room = max(0, page * pageSize - flat.count)
+            let ordered = unseen(ranked).filter(accept)
+            let fresh = Array((ordered.filter(isBlock)
+                + ordered.filter { !isBlock($0) }).prefix(room))
+            if fresh.isEmpty { return items(page) }
+            var all = flat + fresh
+            all = Array(all.prefix(Self.maxPages * pageSize))
+            var rebuilt: [[VideoItem]] = []
+            var i = 0
+            while i < all.count {
+                rebuilt.append(Array(all[i..<min(i + pageSize, all.count)]))
+                i += pageSize
+            }
+            pages = rebuilt
+            return items(page)
+        }
         let candidates = unseen(ranked).filter(accept)
         // Take every unseen full-coverage card; take lesser cards only
         // up to filling the requested page.
@@ -860,10 +882,29 @@ enum SearchParser {
                           }) else { return false }
                     // A generic concept-only title with no other
                     // name-like token is a partial, not a stranger.
-                    let others = tokens(row.2.title).filter {
-                        !conceptWords.contains($0) && !stopwords.contains($0)
-                    }
+                    // Title AND channel: a stranger's name may sit
+                    // only in the channel ("Feet Fetish" by another
+                    // performer), which is still a stranger.
+                    let others = tokens(row.2.title + " " + row.2.channel)
+                        .filter {
+                            !conceptWords.contains($0)
+                                && !stopwords.contains($0)
+                        }
                     return !others.isEmpty
+                }
+            }
+        }
+        // Single distinctive word (e.g. "sufalia"): only two sources
+        // carry her, the rest return random lists. Source-confirmed
+        // cards with zero token evidence are dropped once any real
+        // card exists — confirmation alone is not evidence.
+        do {
+            let qTokens = uniqueTokens(q)
+            if qTokens.count == 1, !conceptWords.contains(qTokens[0]),
+               eligible.contains(where: { $0.1 == 0 }) {
+                eligible.removeAll { row in
+                    row.1 > 0 && termCoverage(row.2, query: q) == 0
+                        && !blockMatch(row.2, query: q, intent: intent)
                 }
             }
         }
@@ -1210,7 +1251,98 @@ enum SearchParser {
     /// Collect performer/channel and tag metadata from the bounded card
     /// ancestry. Keep scanning more than the first qualifying ancestor so
     /// separate cast and tag links are not silently lost.
-    private static func cardSignals(_ a: HTMLElement) -> (String, String) {
+    /// Per-source channel/tag extraction profile. VERIFIED 2026-12-25 by
+    /// one real search request per host (see SOURCE_SIGNALS.md): only
+    /// href path prefixes actually observed are listed. Blocked hosts
+    /// (pimpbunny, ultrathots: 403) and hosts with no observed signal
+    /// fall through to generic markers only.
+    static func signalProfile(host: String) -> (channel: [String], tag: [String]) {
+        let h = host.lowercased()
+        switch true {
+        case h.contains("enifuqyou.com"):
+            return (["/models/", "/channels/"], ["/categories/"])
+        case h.contains("watchporn.to"):
+            return (["/models/"], ["/categories/"])
+        case h.contains("porngo.com"):
+            return (["/models/"], ["/categories/"])
+        case h.contains("porntrex.com"):
+            return (["/models/", "/channels/"], ["/tags/", "/categories/"])
+        case h.contains("redtube.com"):
+            return (["/pornstar/", "/channel/", "/channels/"], ["/categories/"])
+        case h.contains("tnaflix.com"):
+            return (["/channels/", "/pornstars/", "/porn-stars/", "/profile/", "/channel/"], ["/categories/", "/tags/"])
+        case h.contains("whoreshub.com"):
+            return (["/models/"], ["/categories/", "/tags/"])
+        case h.contains("xnxx.com"):
+            return (["/pornstars/"], ["/tags/"])
+        case h.contains("youporn.com"):
+            return (["/pornstars/", "/pornstar/", "/channels/", "/channel/"], ["/porntags/", "/categories/", "/category/"])
+        case h.contains("x-fetish.tube"):
+            return (["/models/"], ["/categories/"])
+        case h.contains("findhername.net"):
+            return (["/models/"], ["/categories/"])
+        case h.contains("gotanynudes.com"):
+            return (["/models/"], ["/tag/", "/category/"])
+        case h.contains("hornyfans.to"):
+            return (["/models/"], ["/categories/"])
+        case h.contains("hornyfap.tv"):
+            return (["/models/", "/star/"], ["/categories/"])
+        case h.contains("leak.xxx"):
+            return (["/onlyfans-models/", "/onlyfans-model/"], [])
+        case h.contains("porn4fans.com"):
+            return (["/models/"], ["/categories/", "/tags/"])
+        case h.contains("porntn.com"):
+            return ([], ["/tags/"])
+        case h.contains("shareanynudes.com"):
+            return (["/models/", "/channels/", "/star/", "/pornstars/"], ["/categories/"])
+        case h.contains("sheeshfans.com"):
+            return (["/models/"], ["/categories/", "/tags/"])
+        case h.contains("thothd.com"):
+            return (["/models/"], ["/categories/"])
+        case h.contains("thotslife.com"):
+            return ([], ["/category/"])
+        case h.contains("tsthots.com"):
+            return (["/models/"], ["/categories/"])
+        case h.contains("viralxxxporn.com"):
+            return (["/models/"], ["/categories/"])
+        case h.contains("3movs.com"):
+            return (["/pornstars/", "/channels/"], ["/categories/"])
+        case h.contains("tube8.com"):
+            return (["/pornstars/", "/pornstar/", "/channel/"], ["/porntags/"])
+        case h.contains("x-tg.tube"):
+            return (["/models/"], ["/categories/"])
+        case h.contains("xxthots.com"):
+            return (["/models/"], ["/categories/"])
+        case h.contains("fullporner.com"):
+            return (["/pornstars/"], ["/gtag/", "/category/"])
+        case h.contains("youjizz.com"):
+            return (["/profile/", "/pornstars/"], ["/tags/", "/categories/"])
+        case h.contains("thotchicks.com"):
+            return (["/actors/"], ["/categories/"])
+        case h.contains("hornyleak.tv"):
+            return (["/models/"], ["/categories/", "/tags/"])
+        case h.contains("influencersgonewild.com"):
+            return ([], ["/category/", "/tag/"])
+        case h.contains("leakporner.com"):
+            return (["/actors/"], [])
+        case h.contains("leakslove.com"):
+            return (["/actors/"], [])
+        case h.contains("pornone.com"):
+            return (["/pornstars/", "/channels/"], ["/categories/"])
+        case h.contains("thepornbang.com"):
+            return (["/pornstar/", "/pornstars_24/"], ["/category/", "/tag/"])
+        case h.contains("allpornstream.com"):
+            return (["/actors/"], ["/categories/"])
+        case h.contains("feettube.net"):
+            return (["/stars/"], ["/tag/", "/tags/"])
+        case h.contains("x-x-x.tube"):
+            return (["/models/"], ["/categories/"])
+        default:
+            return ([], [])
+        }
+    }
+
+    private static func cardSignals(_ a: HTMLElement, host: String = "") -> (String, String) {
         var el = a.parent
         var channel: [String] = []
         var tags: [String] = []
@@ -1231,12 +1363,13 @@ enum SearchParser {
                     let value = label.count >= 2 ? label : slug
                     if value.isEmpty { continue }
                     let path = URLComponents(string: href0)?.path.lowercased() ?? href
-                    let channelPath = ["/model", "/channel", "/pornstar", "/performer",
+                    let profile = signalProfile(host: host)
+                    let channelPath = (["/model", "/channel", "/pornstar", "/performer",
                                        "/user/", "/profile", "/actor", "/cast", "/star/"]
+                        + profile.channel)
                         .contains(where: { path.contains($0) })
-                    let tagPath = ["/tag", "/categor", "/keyword"].contains {
-                        path.contains($0)
-                    }
+                    let tagPath = (["/tag", "/categor", "/keyword"] + profile.tag)
+                        .contains { path.contains($0) }
                     let key = value.lowercased()
                     if channelPath && visited.insert("c|\(key)").inserted {
                         channel.append(value)
@@ -1297,7 +1430,7 @@ enum SearchParser {
             guard let url = resolveUrl(pageUrl, href) else { continue }
             if isJunk(title: title, url: url)
                 || isAdCard(title: title, url: url, thumb: thumbUrl) { continue }
-            let (channel, tags) = cardSignals(a)
+            let (channel, tags) = cardSignals(a, host: URLComponents(string: pageUrl)?.host ?? "")
             var item = VideoItem(title: title, url: url, thumb: thumbUrl,
                                  seconds: seconds, referer: pageUrl,
                                  channel: channel, tags: tags)
@@ -2491,6 +2624,8 @@ final class SearchEngine: @unchecked Sendable {
                 ? { _ in true }
                 : { SearchParser.blockMatch($0, query: query) })
         guard !pageItems.isEmpty, pageItems.map({ $0.key }) != before else { return false }
+        // From the first yield, shown cards keep their places.
+        pool.ledger.isFrozen = true
         onHasNext?(!pool.hasMoreHosts.isEmpty || !pool.ledger.unseen(ranked).isEmpty)
         rememberPool("search-pool-v11|\(query.lowercased())", pool)
         yield(pageItems)

@@ -327,6 +327,17 @@ let filtered = SearchParser.rankBatch(mixerBatch + realBatch + [identityCard],
 eq("mixer batch with zero full-name cards is filtered out",
    filtered.map { $0.title },
    ["Goddess Grazi foot worship", "Sweaty soles session"])
+// Concept-only stranger whose name is only in the channel (prii feet
+// phone test: "Feet Fetish" cards from other performers) is dropped,
+// while a generic partial with no other name stays after the block.
+let channelStranger = SearchParser.rankBatch([
+    v("Prii feet worship", url: "https://real.example/p/1"),
+    v("Feet Fetish", url: "https://mixer.example/p/2", channel: "SandraAmber"),
+    v("Feet only here", url: "https://mixer.example/p/3"),
+], query: "prii feet")
+eq("channel-only stranger dropped, generic partial kept",
+   channelStranger.map { $0.title },
+   ["Prii feet worship", "Feet only here"])
 // Intent classification: concept, mixed, person, single.
 eq("footjob licking is concept",
    SearchParser.queryIntent("licking feet"), .concept)
@@ -381,6 +392,29 @@ let mixedPool = (0..<8).map { i in
 eq("concept-only strangers dropped, distinctive kept",
    SearchParser.rankBatch(mixedPool, query: "goddess grazi").map { $0.title },
    ["Goddess Grazi footjob", "Grazi Mourao scene"])
+// Single distinctive word: zero-evidence random dropped.
+let singlePool = (0..<8).map { i in
+    v("Random stranger \(i)", url: "https://noise.example/v/\(i)")
+} + [v("Sufalia dirty feet worship", url: "https://real.example/v/1")]
+eq("single word keeps only real",
+   SearchParser.rankBatch(singlePool, query: "sufalia").map { $0.title },
+   ["Sufalia dirty feet worship"])
+// Frozen ledger: page 1 shown, late full-coverage card must not move
+// it and must lead page 2 before lesser cards.
+do {
+    var ledger = PageLedger()
+    let fq = "name15 name16"
+    let first = (0..<60).map { v("name15 name16 \($0)", url: "https://f.example/\($0)") }
+    _ = ledger.commit(page: 1, ranked: first, pageSize: 60, query: fq)
+    ledger.isFrozen = true
+    let late = v("name15 name16 late", url: "https://f.example/late")
+    let lesser = v("name15 only", url: "https://f.example/lesser")
+    _ = ledger.commit(page: 2, ranked: [lesser, late], pageSize: 60, query: fq)
+    eq("frozen page 1 unchanged", ledger.items(1).map { $0.url },
+       first.map { $0.url })
+    eq("late block card leads page 2", ledger.items(2).first?.url,
+       "https://f.example/late")
+}
 eq("source confirmation cannot leak into a different query",
    SearchParser.admissionTier(staleQueryConfirmation, query: "xqzvkwjplm"), nil as Int?)
 
@@ -952,8 +986,10 @@ do {
         func gu(_ n: String) -> String { "https://gen.example/\(n)" }
         let lesser = (0..<130).map { v("Feet clip \($0)", url: gu("l\($0)")) }
         let blockA = (0..<40).map { v("Feet worship \($0)", url: gu("a\($0)")) }
+        // Distinct videos: same title+duration would be duplicates by
+        // the dedupe rule, so each late card needs its own title.
         let blockLate = (0..<50).map {
-            v("Worship session", url: gu("b\($0)"), tags: "feet worship")
+            v("Worship session \($0)", url: gu("b\($0)"), tags: "feet worship")
         }
         var book = PageLedger()
         // Page 1-2 committed with only part of the block known.
