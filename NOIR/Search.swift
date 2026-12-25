@@ -789,7 +789,10 @@ enum SearchParser {
 
     /// Stable video identity for cross-source consensus/deduplication.
     static func identityKey(_ v: VideoItem) -> String {
-        if !v.titleKey.isEmpty { return "\(v.titleKey)|\(v.seconds)" }
+        // Title alone: the same video re-uploaded across sources often
+        // carries a slightly different duration, which let duplicates
+        // onto later pages (prii feet phone test).
+        if !v.titleKey.isEmpty { return v.titleKey }
         return v.key
     }
 
@@ -837,6 +840,24 @@ enum SearchParser {
                 }
             }
             if !drop.isEmpty { eligible.removeAll { drop.contains($0.0) } }
+        }
+        // Mixed query (concept + distinctive word, e.g. "goddess grazi"):
+        // cards matching ONLY the concept word (Goddess Jessica/Christina)
+        // are strangers, not partials. Once any full-coverage card exists,
+        // concept-only cards are dropped entirely.
+        do {
+            let qTokens = uniqueTokens(q)
+            let distinctive = qTokens.filter { !conceptWords.contains($0) }
+            if !distinctive.isEmpty, distinctive.count < qTokens.count,
+               eligible.contains(where: { $0.1 == 0 }) {
+                eligible.removeAll { row in
+                    row.1 > 0 && !distinctive.contains { token in
+                        evidenceFields(row.2).contains {
+                            tokenHit(token, in: Set(tokens($0)))
+                        }
+                    }
+                }
+            }
         }
         let counts = countsOverride ?? consensusCounts(eligible.map { $0.2 })
         // Never tokenize inside the sort comparator: that allocated
@@ -1562,9 +1583,7 @@ enum ApsMirrorFilter {
     }
 
     private static func verify(_ v: VideoItem) async -> Bool {
-        lock.lock()
-        let cached = verdicts[v.url]
-        lock.unlock()
+        let cached = lock.withLock { verdicts[v.url] }
         if let cached { return cached }
 
         let r = await Net.get(v.url, referer: v.url,
@@ -1572,14 +1591,14 @@ enum ApsMirrorFilter {
         // Unverified = not shown. The network layer enforces this as a hard
         // wall-clock deadline and cancels its URLSession task on cancellation.
         let ok = r.map { playableBody($0.body) } ?? false
-        lock.lock()
-        if verdicts[v.url] == nil { verdictOrder.append(v.url) }
-        verdicts[v.url] = ok
-        while verdictOrder.count > maxCachedVerdicts {
-            let expired = verdictOrder.removeFirst()
-            verdicts.removeValue(forKey: expired)
+        lock.withLock {
+            if verdicts[v.url] == nil { verdictOrder.append(v.url) }
+            verdicts[v.url] = ok
+            while verdictOrder.count > maxCachedVerdicts {
+                let expired = verdictOrder.removeFirst()
+                verdicts.removeValue(forKey: expired)
+            }
         }
-        lock.unlock()
         return ok
     }
 
@@ -2382,7 +2401,18 @@ final class SearchEngine: @unchecked Sendable {
                 }
             case .firstPaintDeadline:
                 firstPaintReached = true
-                onPartial?(completed.sorted { $0.index < $1.index })
+                // Never paint a partial-only page: it would commit
+                // strangers to page 1 before the real block arrives
+                // (goddess grazi phone test). Wait for strong results
+                // or the soft deadline instead.
+                let anyStrong = completed.contains { c in
+                    c.items.contains {
+                        SearchParser.admissionTier($0, query: query) == 0
+                    }
+                }
+                if anyStrong {
+                    onPartial?(completed.sorted { $0.index < $1.index })
+                }
                 lastEmission = completed.contains { !$0.items.isEmpty }
                     ? Date() : .distantPast
             case .blockingDeadline:
@@ -2512,12 +2542,12 @@ final class SearchEngine: @unchecked Sendable {
             await self.backgroundFillLoop(
                 poolKey: poolKey, query: query, channel: channel,
                 gen: gen, initial: initial)
-            self.lock.lock()
-            if self.backgroundFillTasks[poolKey]?.channel == channel,
-               self.backgroundFillTasks[poolKey]?.generation == gen {
-                self.backgroundFillTasks.removeValue(forKey: poolKey)
+            self.lock.withLock {
+                if self.backgroundFillTasks[poolKey]?.channel == channel,
+                   self.backgroundFillTasks[poolKey]?.generation == gen {
+                    self.backgroundFillTasks.removeValue(forKey: poolKey)
+                }
             }
-            self.lock.unlock()
         }
         backgroundFillTasks[poolKey] = ActiveBackgroundFillTask(
             channel: channel, generation: gen, task: task)
@@ -2602,14 +2632,14 @@ final class SearchEngine: @unchecked Sendable {
         // App-page changes for the same query share a generation. A genuinely
         // different query advances it and cancels only the obsolete query's
         // background/source tasks.
-        lock.lock()
-        if activeQueries[channel] != normalized {
-            gens[channel] = (gens[channel] ?? 0) + 1
-            activeQueries[channel] = normalized
-            engagedChannels.remove(channel)
+        let gen: Int = lock.withLock {
+            if activeQueries[channel] != normalized {
+                gens[channel] = (gens[channel] ?? 0) + 1
+                activeQueries[channel] = normalized
+                engagedChannels.remove(channel)
+            }
+            return gens[channel] ?? 1
         }
-        let gen = gens[channel] ?? 1
-        lock.unlock()
         cancelObsoleteWork(keepingPoolKey: poolKey,
                            channel: channel, generation: gen)
 
@@ -2816,22 +2846,23 @@ final class SearchEngine: @unchecked Sendable {
     }
 
     func clearCache() async {
-        lock.lock()
-        for channel in Array(gens.keys) { gens[channel, default: 0] += 1 }
-        let sourceWork = sourceTasks.values.map(\.task)
-        let fillWork = backgroundFillTasks.values.map(\.task)
-        sourceTasks.removeAll()
-        backgroundFillTasks.removeAll()
-        activeQueries.removeAll()
-        lateSourceResults.removeAll()
-        lateSourceItemCounts.removeAll()
-        mem = [:]
-        memOrder = []
-        pools = [:]
-        poolOrder = []
-        sourcePageCumulative = [:]
-        cumulativeOrder = []
-        lock.unlock()
+        let (sourceWork, fillWork) = lock.withLock {
+            for channel in Array(gens.keys) { gens[channel, default: 0] += 1 }
+            let sourceWork = sourceTasks.values.map(\.task)
+            let fillWork = backgroundFillTasks.values.map(\.task)
+            sourceTasks.removeAll()
+            backgroundFillTasks.removeAll()
+            activeQueries.removeAll()
+            lateSourceResults.removeAll()
+            lateSourceItemCounts.removeAll()
+            mem = [:]
+            memOrder = []
+            pools = [:]
+            poolOrder = []
+            sourcePageCumulative = [:]
+            cumulativeOrder = []
+            return (sourceWork, fillWork)
+        }
         sourceWork.forEach { $0.cancel() }
         fillWork.forEach { $0.cancel() }
         await DiskCache.clear()

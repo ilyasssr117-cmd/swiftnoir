@@ -775,35 +775,29 @@ enum Net {
     /// 0/188/376). Results cached, in-flight deduped: the same stream
     /// URL is never re-requested by probing.
     static func probe(_ url: String, _ referer: String) async -> ProbeResult {
-        probeLock.lock()
-        if let hit = probeCache[url] {
-            probeLock.unlock()
-            return hit
-        }
-        if let flight = probeFlight[url] {
-            probeLock.unlock()
-            return await flight.task.value
-        }
-        let gen = probeGen
+        let existing: (ProbeResult?, Task<ProbeResult, Never>?) =
+            probeLock.withLock { (probeCache[url], probeFlight[url]?.task) }
+        if let hit = existing.0 { return hit }
+        if let flight = existing.1 { return await flight.value }
+        let gen = probeLock.withLock { probeGen }
         let task = Task<ProbeResult, Never> {
             let r = await probeOnce(url, referer)
-            probeLock.lock()
-            if gen == probeGen {
-                if probeCache[url] == nil { probeCacheOrder.append(url) }
-                probeCache[url] = r
-                while probeCache.count > 200, let first = probeCacheOrder.first {
-                    probeCacheOrder.removeFirst()
-                    probeCache.removeValue(forKey: first)
+            probeLock.withLock {
+                if gen == probeGen {
+                    if probeCache[url] == nil { probeCacheOrder.append(url) }
+                    probeCache[url] = r
+                    while probeCache.count > 200, let first = probeCacheOrder.first {
+                        probeCacheOrder.removeFirst()
+                        probeCache.removeValue(forKey: first)
+                    }
+                }
+                if probeFlight[url]?.gen == gen {
+                    probeFlight.removeValue(forKey: url)
                 }
             }
-            if probeFlight[url]?.gen == gen {
-                probeFlight.removeValue(forKey: url)
-            }
-            probeLock.unlock()
             return r
         }
-        probeFlight[url] = (gen, task)
-        probeLock.unlock()
+        probeLock.withLock { probeFlight[url] = (gen, task) }
         return await task.value
     }
 

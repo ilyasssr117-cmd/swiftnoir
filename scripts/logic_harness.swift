@@ -373,6 +373,14 @@ let conceptPool = (0..<8).map { i in
 eq("concept search keeps full coverage, drops zero-exact batch noise",
    SearchParser.rankBatch(conceptPool, query: "licking feet").map { $0.title },
    ["Licking feet worship", "Feet close up"])
+// Mixed query: concept-only strangers dropped once real exists.
+let mixedPool = (0..<8).map { i in
+    v("Goddess Jessica \(i)", url: "https://noise.example/v/\(i)")
+} + [v("Goddess Grazi footjob", url: "https://real.example/v/1"),
+     v("Grazi Mourao scene", url: "https://real.example/v/2")]
+eq("concept-only strangers dropped, distinctive kept",
+   SearchParser.rankBatch(mixedPool, query: "goddess grazi").map { $0.title },
+   ["Goddess Grazi footjob", "Grazi Mourao scene"])
 eq("source confirmation cannot leak into a different query",
    SearchParser.admissionTier(staleQueryConfirmation, query: "xqzvkwjplm"), nil as Int?)
 
@@ -957,7 +965,7 @@ do {
         let all = SearchParser.rankBatch(lesser + blockA + blockLate, query: gq)
         _ = book.commit(page: 3, ranked: all, pageSize: 60, query: gq)
         _ = book.commit(page: 4, ranked: all, pageSize: 60, query: gq)
-        let flat = book.pages.joined()
+        let flat = Array(book.pages.joined())
         let firstLesser = flat.firstIndex {
             SearchParser.admissionTier($0, query: gq) != 0
         } ?? flat.count
