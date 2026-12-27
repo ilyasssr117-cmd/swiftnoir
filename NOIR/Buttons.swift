@@ -237,3 +237,20 @@ struct NoirSegmented<T: Hashable>: View {
         .labelsHidden()
     }
 }
+
+extension DynamicTypeSize {
+    /// Rough text-scale factor vs the default (.large), for button
+    /// min-height scaling with Dynamic Type.
+    var noirScale: CGFloat {
+        switch self {
+        case .xSmall: return 0.82
+        case .small: return 0.88
+        case .medium: return 0.94
+        case .large: return 1
+        case .xLarge: return 1.12
+        case .xxLarge: return 1.24
+        case .xxxLarge: return 1.35
+        default: return 1.6 // accessibility sizes
+        }
+    }
+}
