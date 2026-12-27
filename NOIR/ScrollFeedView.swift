@@ -141,7 +141,9 @@ final class ScrollFeedModel: ObservableObject {
 
     private static func fetchData(_ url: URL) async -> Data? {
         var req = URLRequest(url: url, timeoutInterval: 20)
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X)",
+        // VxTwitter 403s browser UAs; a bot UA gets the JSON (verified
+        // in Reqable: same request, bot UA -> 200).
+        req.setValue("Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
                      forHTTPHeaderField: "User-Agent")
         return try? await URLSession.shared.data(for: req).0
     }

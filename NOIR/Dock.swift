@@ -67,7 +67,7 @@ struct NoirDock: View {
                     ZStack(alignment: .topLeading) {
                         Capsule()
                             .fill(Color.primary.opacity(dragging ? 0.12 : 0.07))
-                            .frame(width: w + 9, height: geo.size.height - kDockPaddingV * 2)
+                            .frame(width: w - 4, height: geo.size.height - kDockPaddingV * 2 - 6)
                             .scaleEffect(x: stretch,
                                          y: dragging ? 1.06 : 1,
                                          anchor: .center)
@@ -172,10 +172,10 @@ private struct DockItem: View {
     var body: some View {
         VStack(spacing: 2) {
             Image(systemName: icon)
-                .font(.system(size: 23, weight: .medium))
-                .frame(width: 32, height: 28)
+                .font(.system(size: 19, weight: .medium))
+                .frame(width: 28, height: 24)
                 .foregroundColor(proximity > 0.5 ? N.red : Color.primary)
-                .scaleEffect(1 + proximity * 0.22)
+                .scaleEffect(1 + proximity * 0.06)
                 .animation(Motion.selectionSpring, value: proximity)
             if !compact {
                 Spacer().frame(height: 0)
