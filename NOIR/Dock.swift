@@ -57,6 +57,9 @@ struct NoirDock: View {
             .padding(.top, 4)
             .padding(.bottom, Layout.safeBottom > 0 ? Layout.safeBottom : 8)
         }
+        // Fixed intrinsic height: this bar is overlaid in ShellView's
+        // ZStack, so it must never accept the full proposed height.
+        .fixedSize(horizontal: false, vertical: true)
         .background(N.bg.ignoresSafeArea(edges: .bottom))
         .animation(reduceMotion ? nil : Motion.quickAnim, value: selected)
     }
@@ -80,7 +83,9 @@ private struct DockItem: View {
                 .foregroundColor(active ? (N.dark ? N.red : N.redDark) : N.faint)
                 .lineLimit(1)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // No maxHeight: .infinity here — it made the whole bar expand
+        // to screen height, centring the tabs and covering content.
+        .frame(maxWidth: .infinity, minHeight: 45)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
