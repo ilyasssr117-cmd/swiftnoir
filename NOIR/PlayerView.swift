@@ -1378,7 +1378,6 @@ struct PlayerView: View {
                 // cover is what covered us.
                 if !showFullscreen { model.teardown() }
             }
-            }
             .fullScreenCover(isPresented: $showFullscreen,
                              onDismiss: { model.fullscreenClosed() }) {
                 FullscreenPlayerView(model: model, video: video) {
