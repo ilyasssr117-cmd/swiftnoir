@@ -345,10 +345,9 @@ struct VideoGrid: View {
     @Environment(\.noirTabActive) private var tabActive
 
     var body: some View {
-        var seenKeys = Set<String>()
+        // Duplicates stay (R5): identity is per-occurrence, not per-URL.
         let shown = videos.filter {
             !$0.thumb.trimmingCharacters(in: .whitespaces).isEmpty
-                && seenKeys.insert($0.key).inserted
         }
         let columns = videoGridColumns(
             innerWidth: UIScreen.main.bounds.width - Layout.margin * 2)
@@ -358,11 +357,11 @@ struct VideoGrid: View {
         let targetPixels = min(NOIRResourceBudget.current.thumbnailMaxPixel,
                                Int(cellWidth * UIScreen.main.scale))
         LazyVGrid(columns: columns, spacing: 18) {
-            ForEach(Array(shown.enumerated()), id: \.element.key) { index, _ in
+            ForEach(Array(shown.enumerated()), id: \.element.id) { index, _ in
                 let video = shown[index]
                 VideoCard(video: video, related: related ?? shown,
                           targetMaxPixel: targetPixels)
-                    .task(id: "prefetch-\(video.key)-\(tabActive)") {
+                    .task(id: "prefetch-\(video.id)-\(tabActive)") {
                         // One prefetch task per grid. Visible cells load
                         // themselves; speculative posters run at utility
                         // priority behind the visible cards.

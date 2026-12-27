@@ -71,6 +71,10 @@ struct HomeView: View {
                 }
                 .noirScrollTracking(offset: $scrollOffset,
                                     minimized: $dockMinimized)
+                .onReceive(NotificationCenter.default.publisher(for: .noirScrollToTop)) { note in
+                    guard note.object as? Int == NoirTab.home.rawValue else { return }
+                    withAnimation(nil) { proxy.scrollTo("homeTop", anchor: .top) }
+                }
                 .refreshable {
                     await SearchEngine.shared.clearCache()
                     pageCache = [:]
@@ -179,10 +183,14 @@ struct HomeView: View {
         videos = pageCache[targetPage] ?? []
         let stream = SearchEngine.shared.stream(
             query: cat.lowercased(), channel: "home", page: targetPage,
-            onHasNext: { hasNext in
+            onSignal: { signal in
                 Task { @MainActor in
-                    if hasNext && maxPage < targetPage + 1 {
-                        maxPage = targetPage + 1
+                    guard category == cat, page == targetPage else { return }
+                    if signal.hasAnotherPage {
+                        maxPage = max(maxPage, targetPage + 1)
+                    } else if pageCache[targetPage + 1] == nil,
+                              maxPage == targetPage + 1 {
+                        maxPage = targetPage
                     }
                 }
             })

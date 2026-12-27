@@ -59,6 +59,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+        SearchEngine.shared.handleMemoryWarning()
+    }
+
     func applicationWillResignActive(_ application: UIApplication) {
         AppDiagnostics.shared.recordAppState("inactive")
     }
@@ -220,7 +224,7 @@ private struct AgeGateView: View {
                 .foregroundColor(N.sub)
                 .multilineTextAlignment(.center)
             Spacer().frame(height: 32)
-            NoirButton(label: "I am 18+ — Enter", expand: true,
+            NoirButton(label: "I am 18 or older", expand: true,
                        onPressed: Store.shared.setAge)
         }
         .padding(.horizontal, Layout.margin + 8)
@@ -291,7 +295,16 @@ private struct ShellView: View {
     }
 
     private func select(_ t: NoirTab) {
-        if t == tab { return }
+        // HIG: reselecting the current tab pops to its root, or scrolls
+        // to the top when already at the root.
+        if t == tab {
+            if !(paths[t] ?? []).isEmpty {
+                paths[t] = []
+            } else {
+                NotificationCenter.default.post(name: .noirScrollToTop, object: t.rawValue)
+            }
+            return
+        }
         visited.insert(t)
         withAnimation(Motion.selectionSpring) { tab = t }
         AppDiagnostics.shared.record("Tab selected", details: [

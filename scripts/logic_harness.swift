@@ -104,8 +104,19 @@ eq("allpornstream candidate timeout is bounded", ApsMirrorFilter.perItemTimeout,
 eq("allpornstream verification concurrency follows device budget", ApsMirrorFilter.maxConcurrentVerifications, NOIRResourceBudget.current.maxConcurrentMirrorChecks)
 eq("allpornstream verdict cache is bounded", ApsMirrorFilter.maxCachedVerdicts, 120)
 eq("app page size remains 60", SearchEngine.appPageSize, 60)
+let cacheNow = Date(timeIntervalSince1970: 1_800_000_000)
+check("search cache remains fresh inside TTL", SearchEngine.isFresh(
+    cacheNow.addingTimeInterval(-SearchEngine.ttl + 1), now: cacheNow))
+check("search cache expires at TTL", !SearchEngine.isFresh(
+    cacheNow.addingTimeInterval(-SearchEngine.ttl - 1), now: cacheNow))
 eq("iPhone XS raw search pool is bounded", xsBudget.maxSearchRawItems, 1200)
-eq("iPhone XS ranked pool is bounded", xsBudget.maxSearchPoolItems, 600)
+eq("iPhone XS ranked pool stays at 600 on 4 GB", xsBudget.maxSearchPoolItems, 600)
+check("iPhone XS background fill only retries page 1",
+      SearchEngine.allowsBackgroundPage(1, budget: xsBudget)
+        && !SearchEngine.allowsBackgroundPage(2, budget: xsBudget))
+let highMemoryBudget = NOIRResourceBudget.forPhysicalMemory(8 * 1024 * 1024 * 1024)
+check("higher-memory background fill may advance native pages",
+      SearchEngine.allowsBackgroundPage(2, budget: highMemoryBudget))
 eq("background fill is capped to one XS round to protect scroll/playback",
    SearchEngine.backgroundFillRounds(for: xsBudget), 1)
 eq("higher-memory devices retain three background fill rounds",
@@ -223,6 +234,39 @@ eq("partial-only candidates are after every full-evidence candidate",
    ["Hijabi only here", "Feet only here"])
 eq("termCoverage feet/foot synonym",
    SearchParser.termCoverage(v("Hijabi foot worship"), query: "hijabi feet"), 2)
+
+// GENERAL name-spacing variants, every search (HAR 2026-12-26 case):
+// spaced name in title vs concatenated query, and the reverse.
+eq("spaced title name covers concatenated query",
+   SearchParser.termCoverage(
+       v("Allie Baby Enjoys Being Drilled"), query: "alliebabyxx"), 1)
+eq("concatenated title name covers spaced query",
+   SearchParser.termCoverage(
+       v("Alliebabyxx Bounces Her Ass"), query: "allie baby"), 2)
+eq("spaced variant is full coverage for any name",
+   SearchParser.admissionTier(
+       v("Valerica Steele live session"), query: "valericasteele"), 0)
+eq("concatenated variant is full coverage for any name",
+   SearchParser.admissionTier(
+       v("ValericaSteeleOfficial live session"), query: "valerica steele"), 0)
+check("spaced name is exact for concatenated query",
+      SearchParser.exactFullName(
+          v("Allie Baby Tease"), query: "alliebabyxx"))
+// Strangers stay out: a different surname after the generic word is
+// not rescued by concatenation in either direction.
+eq("stranger surname not covered by concatenation",
+   SearchParser.termCoverage(
+       v("Goddess Jessica worship"), query: "goddess grazi"), 1)
+eq("stranger not admitted for concatenated query",
+   SearchParser.rankBatch(
+       [v("Goddess Jessica worship", url: "https://a.example.com/gj"),
+        v("Goddess Grazi worship", url: "https://a.example.com/gg")],
+       query: "goddessgrazi").map { $0.title },
+   ["Goddess Grazi worship"])
+eq("gibberish spaced query still zero",
+   SearchParser.rankBatch(
+       [v("Random one", url: "https://a.example.com/r1")],
+       query: "zzqxv wqplm").count, 0)
 
 let singleName = SearchParser.rankBatch([
     v("Generic popular scene", url: "https://a.example.com/g1"),
@@ -406,7 +450,7 @@ do {
     let fq = "name15 name16"
     let first = (0..<60).map { v("name15 name16 \($0)", url: "https://f.example/\($0)") }
     _ = ledger.commit(page: 1, ranked: first, pageSize: 60, query: fq)
-    ledger.isFrozen = true
+    ledger.freeze(through: 1)
     let late = v("name15 name16 late", url: "https://f.example/late")
     let lesser = v("name15 only", url: "https://f.example/lesser")
     _ = ledger.commit(page: 2, ranked: [lesser, late], pageSize: 60, query: fq)
@@ -579,6 +623,21 @@ eq("pornone page2", byHost["pornone.com"]?.pageUrlsFor("feet", 2).first,
    "https://pornone.com/search/2?q=feet")
 eq("feettube url", byHost["feettube.net"]?.urlsFor("footjob").first,
    "https://feettube.net/tag/footjob/")
+check("ifuqyou observed signal profile matches configured host",
+      SearchParser.signalProfile(host: "enwww.ifuqyou.com").channel.contains("/models/"))
+let placeholderSource = SourceDef(
+    "placeholder.example",
+    ["https://placeholder.example/search/{q}?plus={plus}"],
+    pageTemplate: "https://placeholder.example/search/{page}?q={q}&plus={plus}")
+check("literal {page} remains encoded query data",
+      placeholderSource.pageUrlsFor("{page}", 2).first?
+        .contains("q=%7Bpage%7D") == true)
+check("literal {plus} remains encoded query data",
+      placeholderSource.pageUrlsFor("{plus}", 2).first?
+        .contains("q=%7Bplus%7D") == true)
+check("literal {page} never becomes the pagination slot",
+      placeholderSource.pageUrlsFor("{page}", 2).first?
+        .contains("/search/2?q=") == true)
 eq("igw url", byHost["influencersgonewild.com"]?.urlsFor("test").first,
    "https://influencersgonewild.com/?s=test")
 eq("leakporner url", byHost["leakporner.com"]?.urlsFor("test").first,
@@ -602,9 +661,16 @@ let deduped = StableResults.dedupeBatch([
     v("Same Title Here", url: "https://pornone.com/video/1"),
     v("Other Title Here", url: "https://example.com/2"),
 ])
-eq("dedupe count", deduped.count, 2)
-eq("dedupe keeps direct copy", deduped.first?.url,
-   "https://pornone.com/video/1")
+eq("duplicate video cards remain", deduped.count, 3)
+eq("duplicate order is preserved", deduped.map { $0.url }, [
+    "https://allpornstream.com/post/1",
+    "https://pornone.com/video/1",
+    "https://example.com/2",
+])
+let sameURLA = v("Same Video Title", url: "https://same.example/video?id=7")
+let sameURLB = v("Same Video Title", url: "https://same.example/video?id=7")
+check("separate extracted cards receive distinct fallback IDs",
+      sameURLA.id != sameURLB.id)
 eq("same title with different duration remains distinct",
    StableResults.dedupeBatch([
        v("Same Title Here", url: "https://a.example.com/1", seconds: 600),
@@ -624,8 +690,78 @@ let novel = SearchParser.onlyNewPageItems(previouslySeen: prevPage, current: [
     v("Beta Video Two", url: "https://b.example.com/10", seconds: 900),
     v("Gamma Video Three", url: "https://b.example.com/11"),
 ])
-eq("onlyNew keeps novel only", novel.map { $0.url },
-   ["https://b.example.com/10", "https://b.example.com/11"])
+eq("native-page duplicates remain", novel.map { $0.url }, [
+    "https://a.example.com/1", "https://b.example.com/9",
+    "https://b.example.com/10", "https://b.example.com/11",
+])
+let firstOccurrence = SearchEngine.occurrenceIdentifier(
+    host: "a.example", page: 1, ordinal: 0, url: "https://x.example/v?id=1")
+eq("same source page-card replay identity is stable",
+   SearchEngine.occurrenceIdentifier(host: "a.example", page: 1, ordinal: 0,
+                                    url: "https://x.example/v?id=1"),
+   firstOccurrence)
+check("same URL from another source is a separate occurrence",
+      firstOccurrence != SearchEngine.occurrenceIdentifier(
+        host: "b.example", page: 1, ordinal: 0,
+        url: "https://x.example/v?id=1"))
+check("same URL on another native page is a separate occurrence",
+      firstOccurrence != SearchEngine.occurrenceIdentifier(
+        host: "a.example", page: 2, ordinal: 0,
+        url: "https://x.example/v?id=1"))
+
+// MARK: - Unknown, truncated, and duplicate native-page outcomes
+
+do {
+    var cursor = SearchSourceProgress()
+    check("unknown shape is not exhausted",
+          cursor.apply(.unknownResponse, page: 1, hasPageTemplate: true)
+            && !cursor.isExhausted)
+    eq("unknown shape retries same page", cursor.nextPage, 1)
+    check("truncated response is not exhausted",
+          cursor.apply(.truncatedResults([v("Valerica video", url: "https://p/1")]),
+                       page: 1, hasPageTemplate: true)
+            && !cursor.isExhausted)
+    eq("truncated response with items advances native page", cursor.nextPage, 2)
+
+    var duplicateCursor = SearchSourceProgress()
+    let pageItems = [v("Valerica video", url: "https://p/1")]
+    for page in 1...4 {
+        check("duplicate page \(page) accepted",
+              duplicateCursor.apply(.results(pageItems), page: page,
+                                    hasPageTemplate: true))
+        eq("duplicate page advances \(page)", duplicateCursor.nextPage, page + 1)
+        if page < 4 {
+            check("duplicate page remains eligible before cap \(page)",
+                  !duplicateCursor.isExhausted)
+        }
+    }
+    check("third consecutive duplicate page stops a loop",
+          duplicateCursor.isExhausted)
+
+    let mailbox = SearchRoundMailbox(expected: 1)
+    mailbox.finish()
+    let mailboxCompletion = SearchSourceCompletion(
+        index: 0,
+        source: SourceDef("harness.example", ["https://harness.example/search/{q}"]),
+        page: 1,
+        outcome: .results([v("Late video", url: "https://harness.example/v/1")]))
+    check("closed mailbox rejects late completion for queueing",
+          !mailbox.record(mailboxCompletion))
+
+    let fullMailbox = SearchRoundMailbox(expected: 129)
+    var acceptedMailboxCompletions = 0
+    for index in 0..<129 {
+        let event = SearchSourceCompletion(
+            index: index,
+            source: SourceDef("harness.example", ["https://harness.example/search/{q}"]),
+            page: 1,
+            outcome: .results([v("Mailbox video \(index)",
+                                url: "https://harness.example/v/\(index)")]))
+        if fullMailbox.record(event) { acceptedMailboxCompletions += 1 }
+    }
+    eq("full mailbox reports every overflowed completion for queueing",
+       acceptedMailboxCompletions, 128)
+}
 
 // MARK: - JSON round-trip (Dart t/u/th/s/r/c/g keys)
 
@@ -636,12 +772,22 @@ let item = VideoItem(title: "Tïtle", url: "https://example.com/v/1",
 let encoded = try! JSONEncoder().encode(item)
 let encodedObj = try! JSONSerialization.jsonObject(with: encoded)
     as! [String: Any]
-eq("json keys", Set(encodedObj.keys), Set(["t", "u", "th", "s", "r", "c", "g"]))
+eq("json keys include occurrence id", Set(encodedObj.keys),
+   Set(["t", "u", "th", "s", "r", "c", "g", "oid"]))
 let decoded = try! JSONDecoder().decode(VideoItem.self, from: encoded)
 eq("json round-trip title", decoded.title, item.title)
 eq("json round-trip seconds", decoded.seconds, 754)
 eq("json round-trip channel", decoded.channel, "Chan")
+eq("json occurrence id survives round-trip", decoded.occurrenceID,
+   item.occurrenceID)
 eq("json score not persisted", decoded.score, 0)
+let legacyJSON = """
+{"t":"Legacy title","u":"https://legacy.example/v/1","th":"https://legacy.example/t.jpg","s":60,"r":"https://legacy.example/search","c":"","g":""}
+"""
+let legacyDecoded = try! JSONDecoder().decode(
+    VideoItem.self, from: Data(legacyJSON.utf8))
+check("legacy cache item receives an occurrence identity",
+      !legacyDecoded.occurrenceID.isEmpty)
 let confirmedCodable = item.withSourceQueryConfirmation(
     SearchParser.queryConfirmationKey("Valerica Steele"))
 let confirmedRoundTrip = try! JSONDecoder().decode(
@@ -809,6 +955,56 @@ check("HTML card extracts performer channel",
 check("HTML card extracts tags",
       metadataParsed.first?.tags.lowercased().contains("valerica steele") == true)
 
+// data-webp lazy thumbnail (src is an empty data: placeholder) must
+// not drop the card — general thumb() rule, every source.
+let webpCard = """
+<div class="card">
+  <a href="/video/96669/alliebabyxxfree-beauty" title="Alliebabyxxfree Beauty Video">
+    <img src="data:image/svg+xml;base64,PHN2Zz4=" data-webp="https://cdn.example.com/beauty.webp" alt="Alliebabyxxfree Beauty Video">
+    <span>17:06</span>
+  </a>
+</div>
+"""
+let webpParsed = SearchParser.parse(
+    body: page([webpCard]),
+    pageUrl: "https://viralxxxporn.com/search/?q=alliebabyx",
+    query: "alliebabyxx")
+eq("data-webp card is parsed", webpParsed.count, 1)
+eq("data-webp thumbnail used", webpParsed.first?.thumb,
+   "https://cdn.example.com/beauty.webp")
+
+// /onlyfans-creators/<name>/ is a channel path on any host that uses
+// it; the /categories/onlyfans-creators/ index is not a channel.
+let creatorCard = """
+<div class="card">
+  <a href="/videos/allie-baby-enjoys" title="Allie Baby Enjoys Being Drilled">
+    <img src="https://cdn.example.com/enjoys.jpg"><span>21:54</span>
+  </a>
+  <a href="/onlyfans-creators/alliebabyxx-content/">AllieBabyxx</a>
+</div>
+"""
+let creatorParsed = SearchParser.parse(
+    body: page([creatorCard]),
+    pageUrl: "https://pimpbunny.com/search/alliebabyx/",
+    query: "alliebabyxx")
+eq("onlyfans-creators card parsed", creatorParsed.count, 1)
+check("onlyfans-creators link is channel identity",
+      creatorParsed.first?.channel.lowercased().contains("alliebabyxx") == true)
+let categoryCard = """
+<div class="card">
+  <a href="/video/generic-one" title="Generic video one">
+    <img src="https://cdn.example.com/g1.jpg"><span>12:34</span>
+  </a>
+  <a href="/categories/onlyfans-creators/">OnlyFans Creators</a>
+</div>
+"""
+let categoryParsed = SearchParser.parse(
+    body: page([categoryCard]),
+    pageUrl: "https://tsthots.com/search/?q=generic",
+    query: "generic")
+check("categories index is not a channel",
+      categoryParsed.first?.channel.isEmpty == true)
+
 eq("entity title parsed when query actually matches",
    SearchParser.parse(
        body: page([card("Don&rsquo;t stop caf&eacute; &amp; go", "entity-one")]),
@@ -861,6 +1057,12 @@ check("relevant feet/foot synonym",
 check("relevant rejects missing word",
       !SearchParser.relevant(title: "Foot massage",
                              url: "https://e.com/video/1", query: "feet worship"))
+eq("concept term is not admitted as another token suffix",
+   SearchParser.termCoverage(v("Sixteen clips"), query: "teen"), 0)
+eq("concept term is not admitted as a suffix of a longer word",
+   SearchParser.termCoverage(v("Eighteen clips"), query: "teen"), 0)
+eq("concept term still matches its own token",
+   SearchParser.termCoverage(v("Teen clip"), query: "teen"), 1)
 check("URL path is valid query evidence",
       SearchParser.relevant(title: "Generic video",
         url: "https://e.com/performer/Valerica-Steele/1",
@@ -877,6 +1079,28 @@ check("non-latin slug not empty", slugUrl != "https://x/search//")
 check("non-latin slug encoded", slugUrl.contains("%D8%AD"))
 eq("latin slug", slugSource.urlsFor("feet worship").first,
    "https://x/search/feet-worship/")
+
+let braceSource = SourceDef(
+    "x.example", ["https://x.example/search?q={q}&plus={plus}"],
+    pageTemplate: "https://x.example/search?q={q}&plus={plus}&page={page}")
+eq("literal {page} stays query data",
+   braceSource.pageUrlsFor("{page}", 2).first,
+   "https://x.example/search?q=%7Bpage%7D&plus=%7Bpage%7D&page=2")
+eq("literal {plus} stays query data",
+   braceSource.pageUrlsFor("{plus}", 2).first,
+   "https://x.example/search?q=%7Bplus%7D&plus=%7Bplus%7D&page=2")
+
+// JSON result URLs and thumbnails are resolved against their response URL.
+let relativeJSON = """
+{"results":[{"title":"Valerica Steele video","url":"/video/1","thumb":"/thumb.jpg","duration":"12:34"}]}
+"""
+let relativeParsed = SearchParser.parse(
+    body: relativeJSON, pageUrl: "https://json.example/api/search",
+    query: "Valerica Steele")
+eq("relative JSON video URL resolved", relativeParsed.first?.url,
+   "https://json.example/video/1")
+eq("relative JSON thumbnail resolved", relativeParsed.first?.thumb,
+   "https://json.example/thumb.jpg")
 
 // MARK: - Cookie jar scoping (Net)
 
@@ -975,19 +1199,64 @@ do {
     eq("J page 1 stable on revisit",
        live.commit(page: 1, ranked: ranked2, pageSize: 60, query: q).map { $0.key },
        grown.map { $0.key })
+    // Late-source fill on a FROZEN short page (every search): late
+    // cards append to the tail, shown cards keep exact positions.
+    var frozenShort = PageLedger()
+    let shownEight = (0..<8).map {
+        v("Valerica Steele shown \($0)", url: u("shown\($0)"))
+    }
+    _ = frozenShort.commit(page: 1, ranked: shownEight, pageSize: 60, query: q)
+    frozenShort.freeze(through: 1)
+    let lateTwo = [v("Valerica Steele late one", url: u("late1")),
+                   v("Valerica Steele late two", url: u("late2"))]
+    let appended = frozenShort.commit(
+        page: 1, ranked: lateTwo + shownEight, pageSize: 60, query: q)
+    eq("frozen short page grows only at its tail",
+       appended.map { $0.key },
+       shownEight.map { $0.key } + lateTwo.map { $0.key })
+    eq("no page 2 while frozen page 1 still has room",
+       frozenShort.items(2).map { $0.key }, [])
 
-    // K: general contiguity, any query (not a performer name).
-    // Full-coverage cards arriving late, interleaved with lesser
-    // commits across pages, must end as ONE block from page 1:
-    // every full-coverage card before the first lesser card in the
-    // whole page sequence.
+    var frozenFull = PageLedger()
+    let sixtyShown = (0..<60).map {
+        v("Valerica Steele committed \($0)", url: u("committed\($0)"))
+    }
+    _ = frozenFull.commit(page: 1, ranked: sixtyShown,
+                          pageSize: 60, query: q)
+    frozenFull.freeze(through: 1)
+    let lateTail = [v("Valerica Steele late tail", url: u("late-tail"))]
+    let frozenFirstPageBefore = frozenFull.items(1).map { $0.key }
+    _ = frozenFull.commit(page: 1, ranked: lateTail + sixtyShown,
+                          pageSize: 60, query: q)
+    eq("late tail does not change a full frozen page",
+       frozenFull.items(1).map { $0.key }, frozenFirstPageBefore)
+    eq("late tail is committed to page 2 without a page-2 request",
+       frozenFull.items(2).map { $0.key }, lateTail.map { $0.key })
+
+    var exactFirst = PageLedger()
+    let identityQuery = "Valerica feet worship"
+    let exactFull = v("Valerica feet worship exact title", url: u("exact-full"))
+    let identityPartial = v("Feet clip", url: u("identity-partial"),
+                            channel: "Valerica")
+    _ = exactFirst.commit(page: 1, ranked: [identityPartial, exactFull],
+                          pageSize: 60, query: identityQuery,
+                          accept: { SearchParser.admissionTier($0, query: identityQuery) == 0 })
+    eq("progressive commit withholds identity-only partial until full scan",
+       exactFirst.items(1).map { $0.key }, [exactFull.key])
+    _ = exactFirst.commit(page: 1, ranked: [identityPartial, exactFull],
+                          pageSize: 60, query: identityQuery)
+    eq("released identity partial follows the exact block",
+       exactFirst.items(1).map { $0.key }, [exactFull.key, identityPartial.key])
+
+    // K: before the ledger is frozen, the global full-coverage block
+    // is assembled ahead of partial cards across app pages. Once the
+    // page is frozen, R3 requires later full matches to append instead.
     do {
         let gq = "feet worship"
         func gu(_ n: String) -> String { "https://gen.example/\(n)" }
         let lesser = (0..<130).map { v("Feet clip \($0)", url: gu("l\($0)")) }
         let blockA = (0..<40).map { v("Feet worship \($0)", url: gu("a\($0)")) }
-        // Distinct videos: same title+duration would be duplicates by
-        // the dedupe rule, so each late card needs its own title.
+        // Distinct occurrences remain distinct even when title/duration match.
         let blockLate = (0..<50).map {
             v("Worship session \($0)", url: gu("b\($0)"), tags: "feet worship")
         }
@@ -1060,6 +1329,16 @@ do {
     let ranked = SearchParser.rankBatch([generic, real], query: "baca barbie")
     eq("L one-typo name ranks first", ranked.first?.key, real.key)
     check("L one-typo is block", SearchParser.blockMatch(real, query: "baca barbie"))
+    let mixedCategoryFirst = v("Generic clip", url: u("mixed-category-first"),
+                               channel: "Grazi")
+    let mixedNameFirst = v("Generic clip", url: u("mixed-name-first"),
+                           channel: "Grazi")
+    check("mixed query identity signal preserves a partial candidate",
+          SearchParser.identitySignalMatch(mixedCategoryFirst, query: "goddess grazi"))
+    check("mixed query identity signal accepts name-first order",
+          SearchParser.identitySignalMatch(mixedNameFirst, query: "grazi goddess"))
+    check("mixed identity-only candidate is not a full-match block member",
+          !SearchParser.blockMatch(mixedCategoryFirst, query: "goddess grazi"))
     check("L generic word alone is not block",
           !SearchParser.blockMatch(generic, query: "baca barbie"))
     // Strong channel signal, no name in title, beats weak title partial.
@@ -1069,14 +1348,39 @@ do {
     eq("M channel-strong beats weak partial", ranked2.first?.key, channelStrong.key)
     // Given name in tags only (surname absent) is still block material.
     let tagsOnly = v("Spa day vlog", url: u("tags"), tags: "beca")
-    check("M tags identity is block",
-          SearchParser.blockMatch(tagsOnly, query: "baca barbie"))
+    check("M tags identity preserves a partial but is not block material",
+          SearchParser.identitySignalMatch(tagsOnly, query: "baca barbie"))
+    check("M tags-only identity is not a full-match block member",
+          !SearchParser.blockMatch(tagsOnly, query: "baca barbie"))
     // Gibberish stays zero even with fuzzy matching.
     eq("N gibberish still zero", SearchParser.rankBatch(
         [real, generic, channelStrong], query: "jakaojenensuuzgqqa").count, 0)
     eq("N near-gibberish two words zero", SearchParser.rankBatch(
         [real, generic], query: "zzqxv wqplm").count, 0)
 }
+
+// Pending work is not a next page. A short restored slice is not frozen.
+let pendingOnly = SearchPageSignal.resolve(
+    pageCount: 1, page: 1, unseenCount: 0, pending: true)
+check("in-flight sources do not invent a next page", !pendingOnly.hasAnotherPage)
+check("in-flight sources stay visible as still searching", pendingOnly.stillSearching)
+let realNext = SearchPageSignal.resolve(
+    pageCount: 1, page: 1, unseenCount: 3, pending: false)
+check("unseen tail is a real next page", realNext.hasAnotherPage)
+check("settled search is not still searching", !realNext.stillSearching)
+let overflowed = SearchPageSignal.resolve(
+    pageCount: 1, page: 1, unseenCount: 0, pending: false, overflowDropped: 1)
+check("overflowed late results keep a real next page", overflowed.hasAnotherPage)
+check("overflow is not disguised as an in-flight search", !overflowed.stillSearching)
+var shortRestore = PageLedger()
+shortRestore.seed(page: 1, items: [v("Short cached card")], freeze: false)
+eq("short restore is not frozen", shortRestore.frozenPageCount, 0)
+var fullRestore = PageLedger()
+fullRestore.seed(page: 1, items: (0..<60).map {
+    v("Cached \($0)", url: "https://cache.example/\($0)")
+}, freeze: true)
+eq("full restore is frozen", fullRestore.frozenPageCount, 1)
+eq("exact block hold is bounded", SearchEngine.exactBlockHold, 12.0)
 
 print("\(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

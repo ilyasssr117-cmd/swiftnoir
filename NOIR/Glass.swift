@@ -1,15 +1,16 @@
 import SwiftUI
 
-// Liquid Glass design system — port of glass.dart.
+// Liquid Glass — player controls, toast, and over-video buttons only.
+// Tab bars and scrolling content stay opaque matte black so titles
+// never show through. Do not use this on feeds or the tab bar.
 //
 // Two layers, strictly separated:
 // - Content layer: layered solid surfaces (N.bg, N.surface, N.fill) —
 //   readable, cheap, never blurred.
-// - Control layer: only floating bars, detached controls and focused
-//   overlays (dock, top bars, toast, over-video buttons) use glass:
-//   backdrop blur + saturation/brightness compensation so colours
-//   behind stay vivid, a translucent tint, a diagonal light gradient
-//   and a 1px specular edge.
+// - Control layer: player controls, the toast, and over-video buttons.
+//   Tab bars and top bars are opaque. Backdrop blur stays off feeds.
+//   Glass still uses a translucent tint, a diagonal light edge, and
+//   a 1px rim, and only on that control layer.
 //
 // SwiftUI cannot take a blur sigma: the backdrop is a system Material
 // (which carries its own vibrancy, standing in for glass.dart's blur
@@ -110,18 +111,6 @@ struct GlassSurface<Content: View>: View {
             .shadow(color: shadow && !opaque
                         ? .black.opacity(dark ? 0.45 : 0.14) : .clear,
                     radius: 14, x: 0, y: 8)
-    }
-}
-
-/// Floating glass bar (dock, detached toolbars): a GlassSurface with bar
-/// proportions. Content inside must render solid — no nested blur.
-struct LiquidGlassBar<Content: View>: View {
-    var borderRadius: CGFloat = Radii.dock
-    var sigma: Double = 22
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        GlassSurface(borderRadius: borderRadius, sigma: sigma) { content }
     }
 }
 

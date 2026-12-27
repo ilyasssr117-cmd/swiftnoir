@@ -18,7 +18,9 @@ struct SearchView: View {
     @State private var maxPage = 1
     @State private var query = ""
     @State private var pageCache: [Int: [VideoItem]] = [:]
+    @State private var pageCacheDates: [Int: Date] = [:]
     @State private var donePages: Set<Int> = []
+    @State private var stillSearching = false
     @State private var scrollOffset: CGFloat = 0
     @State private var loadTask: Task<Void, Never>?
     @State private var debounceTask: Task<Void, Never>?
@@ -32,11 +34,13 @@ struct SearchView: View {
         // its cards resurfacing later). 20 pages x 60 lightweight items
         // is a bounded, small footprint.
         pageCache[number] = items
+        pageCacheDates[number] = Date()
         while pageCache.count > 20 {
             guard let removable = pageCache.keys
                 .filter({ $0 != 1 && $0 != number }).sorted().first
             else { break }
             pageCache.removeValue(forKey: removable)
+            pageCacheDates.removeValue(forKey: removable)
             donePages.remove(removable)
         }
     }
@@ -62,26 +66,19 @@ struct SearchView: View {
                     .scrollOffsetMarker()
                 }
                 .scrollDismissesKeyboard(.immediately)
-                .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in
-                    SearchEngine.shared.lockPage(channel: "search")
-                })
                 .noirScrollTracking(offset: $scrollOffset,
                                     minimized: $dockMinimized)
+                .onReceive(NotificationCenter.default.publisher(for: .noirScrollToTop)) { note in
+                    guard note.object as? Int == NoirTab.search.rawValue else { return }
+                    withAnimation(nil) { proxy.scrollTo("searchTop", anchor: .top) }
+                }
             }
             VStack(spacing: 0) {
                 NavBar(title: "Search", shrink: scrollOffset / 10)
                 field
                     .padding(.horizontal, Layout.margin)
                     .padding(.vertical, 8)
-                    .background(N.bg.opacity(0.92))
-                    .overlay(alignment: .bottom) {
-                        LinearGradient(
-                            colors: [N.bg.opacity(0.55), .clear],
-                            startPoint: .top, endPoint: .bottom)
-                            .frame(height: 18)
-                            .offset(y: 18)
-                            .allowsHitTesting(false)
-                    }
+                    .background(N.bg)
             }
         }
         .background(N.bg.ignoresSafeArea())
@@ -94,6 +91,7 @@ struct SearchView: View {
                 debounceTask?.cancel()
                 debounceTask = nil
                 loading = false
+                stillSearching = false
             } else {
                 let trimmed = text.trimmingCharacters(in: .whitespaces)
                 if trimmed.count >= Self.minLength && trimmed != query {
@@ -111,20 +109,37 @@ struct SearchView: View {
             recents
         } else if loading && videos.isEmpty {
             SkeletonGrid()
+        } else if videos.isEmpty && stillSearching {
+            Empty(icon: "magnifyingglass",
+                  title: "Still searching",
+                  hint: "Results can still arrive.")
+                .frame(minHeight: 320)
         } else if videos.isEmpty {
             Empty(icon: "magnifyingglass",
                   title: "No Results",
-                  hint: "Try a different word or a shorter search.",
+                  hint: "Nothing matched.",
                   action: "Clear Search") {
                 cancel()
             }
             .frame(minHeight: 320)
         } else {
             VideoGrid(videos: videos, top: 8,
-                      bottom: maxPage > 1 ? 4 : nil)
-                .simultaneousGesture(TapGesture().onEnded {
-                    SearchEngine.shared.lockPage(channel: "search")
-                })
+                      bottom: maxPage > 1 || stillSearching ? 4 : nil)
+            if stillSearching {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(N.sub)
+                    Text("Still searching")
+                        .font(N.caption)
+                        .foregroundColor(N.sub)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Layout.margin)
+                .padding(.top, 4)
+                .padding(.bottom, 8)
+                .accessibilityElement(children: .combine)
+            }
             PageBar(page: page, maxPage: maxPage) { target in
                 goPage(target, proxy: proxy)
             }
@@ -292,28 +307,38 @@ struct SearchView: View {
         if targetPage == 1 { store.addSearch(q) }
         if q != query {
             pageCache = [:]
+            pageCacheDates = [:]
             donePages = []
             maxPage = 1
         }
+        if let cachedAt = pageCacheDates[targetPage],
+           !SearchEngine.isFresh(cachedAt) {
+            pageCache.removeValue(forKey: targetPage)
+            pageCacheDates.removeValue(forKey: targetPage)
+            donePages.remove(targetPage)
+        }
         query = q
         loadTask?.cancel()
-        // Visited page: paint the cached copy immediately, but still
-        // re-stream it. A full-coverage card that arrived late inserts
-        // at the end of the contiguous block and shifts lesser cards
-        // right, so a frozen UI copy would keep showing the block
-        // scattered across pages. The engine yields the committed
-        // page first, then any correction.
         loading = true
+        stillSearching = true
         searched = true
         page = targetPage
         videos = pageCache[targetPage] ?? []
         let stream = SearchEngine.shared.stream(
             query: q, page: targetPage,
-            onHasNext: { hasNext in
+            onSignal: { signal in
                 Task { @MainActor in
-                    // Monotonic: the page count never shrinks under the
-                    // reader; a late hasNext=false only stops growth.
-                    maxPage = max(maxPage, hasNext ? targetPage + 1 : targetPage)
+                    // Ignore signals from a superseded search/page: they
+                    // must not shrink maxPage or flip stillSearching for
+                    // the query now on screen.
+                    guard query == q, page == targetPage else { return }
+                    stillSearching = signal.stillSearching
+                    if signal.hasAnotherPage {
+                        maxPage = max(maxPage, targetPage + 1)
+                    } else if pageCache[targetPage + 1] == nil,
+                              maxPage == targetPage + 1 {
+                        maxPage = targetPage
+                    }
                 }
             })
         loadTask = Task { @MainActor in
@@ -326,7 +351,7 @@ struct SearchView: View {
                     return
                 }
                 finalResultCount = list.count
-                if list.map(\.key) != videos.map(\.key) {
+                if list != videos {
                     withAnimation(.easeOut(duration: 0.18)) {
                         videos = list
                     }
@@ -337,6 +362,7 @@ struct SearchView: View {
             if !Task.isCancelled {
                 donePages.insert(targetPage)
                 loading = false
+                stillSearching = false
                 AppDiagnostics.shared.record("Search completed", details: [
                     "page": "\(targetPage)",
                     "results": "\(finalResultCount)"
@@ -362,6 +388,7 @@ struct SearchView: View {
             query = ""
             searched = false
             loading = false
+            stillSearching = false
             videos = []
             return
         }
@@ -388,6 +415,7 @@ struct SearchView: View {
             query = ""
             searched = false
             loading = false
+            stillSearching = false
             videos = []
         }
     }
@@ -398,10 +426,12 @@ struct SearchView: View {
         SearchEngine.shared.cancel(channel: "search")
         query = ""
         pageCache = [:]
+        pageCacheDates = [:]
         donePages = []
         text = ""
         searched = false
         loading = false
+        stillSearching = false
         videos = []
     }
 

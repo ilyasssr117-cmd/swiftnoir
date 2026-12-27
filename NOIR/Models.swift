@@ -20,13 +20,16 @@ struct VideoItem: Codable, Hashable, Identifiable, Sendable {
     /// query confirmation. Binding the marker to the query prevents a cached
     /// generic card from being admitted for a different search.
     var sourceQueryConfirmation: String = ""
+    /// Stable identity for one extracted source/page/card occurrence.
+    /// A UUID protects synthetic/legacy records until a source slot is assigned.
+    var occurrenceID: String = UUID().uuidString
 
-    var id: String { key }
+    var id: String { occurrenceID.isEmpty ? key : occurrenceID }
 
     init(title: String, url: String, thumb: String, seconds: Int,
          referer: String = "", score: Int = 0,
          channel: String = "", tags: String = "",
-         sourceQueryConfirmation: String = "") {
+         sourceQueryConfirmation: String = "", occurrenceID: String = "") {
         self.title = title
         self.url = url
         self.thumb = thumb
@@ -36,18 +39,28 @@ struct VideoItem: Codable, Hashable, Identifiable, Sendable {
         self.channel = channel
         self.tags = tags
         self.sourceQueryConfirmation = sourceQueryConfirmation
+        self.occurrenceID = occurrenceID.isEmpty ? UUID().uuidString : occurrenceID
     }
 
     func withScore(_ s: Int) -> VideoItem {
         VideoItem(title: title, url: url, thumb: thumb, seconds: seconds,
                   referer: referer, score: s, channel: channel, tags: tags,
-                  sourceQueryConfirmation: sourceQueryConfirmation)
+                  sourceQueryConfirmation: sourceQueryConfirmation,
+                  occurrenceID: occurrenceID)
     }
 
     func withSourceQueryConfirmation(_ queryKey: String) -> VideoItem {
         VideoItem(title: title, url: url, thumb: thumb, seconds: seconds,
                   referer: referer, score: score, channel: channel, tags: tags,
-                  sourceQueryConfirmation: queryKey)
+                  sourceQueryConfirmation: queryKey,
+                  occurrenceID: occurrenceID)
+    }
+
+    func withOccurrenceID(_ id: String) -> VideoItem {
+        VideoItem(title: title, url: url, thumb: thumb, seconds: seconds,
+                  referer: referer, score: score, channel: channel, tags: tags,
+                  sourceQueryConfirmation: sourceQueryConfirmation,
+                  occurrenceID: id)
     }
     /// Dart name.
     func copyWith(score: Int? = nil) -> VideoItem { withScore(score ?? self.score) }
@@ -60,9 +73,8 @@ struct VideoItem: Codable, Hashable, Identifiable, Sendable {
     /// Dart name.
     var duration: String { durationText }
 
-    var key: String {
-        String(url.split(separator: "?", maxSplits: 1).first ?? "").lowercased()
-    }
+    /// Preserve query parameters: they may distinguish separate video IDs.
+    var key: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     /// Unicode-aware normalized title (Arabic/accented titles must not
     /// collapse to an empty dedupe key).
@@ -76,7 +88,7 @@ struct VideoItem: Codable, Hashable, Identifiable, Sendable {
     // MARK: Codable (t/u/th/s/r/c/g, with Dart fromJson fallbacks)
 
     private enum CodingKeys: String, CodingKey {
-        case t, u, th, s, r, c, g, qq
+        case t, u, th, s, r, c, g, qq, oid
         case title, url, thumb, duration, referer, channel, tags
     }
 
@@ -91,6 +103,9 @@ struct VideoItem: Codable, Hashable, Identifiable, Sendable {
         try c.encode(tags, forKey: .g)
         if !sourceQueryConfirmation.isEmpty {
             try c.encode(sourceQueryConfirmation, forKey: .qq)
+        }
+        if !occurrenceID.isEmpty {
+            try c.encode(occurrenceID, forKey: .oid)
         }
     }
 
@@ -119,6 +134,9 @@ struct VideoItem: Codable, Hashable, Identifiable, Sendable {
         channel = str([.c, .channel])
         tags = str([.g, .tags])
         sourceQueryConfirmation = str([.qq])
+        let storedOccurrenceID = str([.oid])
+        occurrenceID = storedOccurrenceID.isEmpty
+            ? UUID().uuidString : storedOccurrenceID
         score = 0
     }
 }

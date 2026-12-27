@@ -388,7 +388,6 @@ struct NOIRResourceBudget: Equatable {
     let maxSearchRawItems: Int
     let maxSearchPoolItems: Int
     let maxSourcePageItems: Int
-    let maxCumulativeItems: Int
     let searchPoolEntries: Int
     let searchMemoryEntries: Int
 
@@ -410,7 +409,6 @@ struct NOIRResourceBudget: Equatable {
             maxSearchRawItems: low ? 1200 : 1600,
             maxSearchPoolItems: low ? 600 : 900,
             maxSourcePageItems: low ? 48 : 64,
-            maxCumulativeItems: low ? 48 : 64,
             searchPoolEntries: low ? 2 : 3,
             searchMemoryEntries: low ? 6 : 10
         )
@@ -522,15 +520,16 @@ private final class FetchDelegate: NSObject, URLSessionDataDelegate,
                     didReceive chunk: Data) {
         var cappedResponse: RawResponse?
         lock.lock()
-        if data.count < cap {
-            data.append(chunk.prefix(cap - data.count))
+        let remaining = max(0, cap - data.count)
+        let exceededCap = chunk.count > remaining
+        if remaining > 0 {
+            data.append(chunk.prefix(remaining))
         }
-        if data.count >= cap {
-            // get() accepts a capped prefix; getBytes() rejects oversize.
-            if chunk.count > 0 && data.count == cap { oversize = true }
+        if exceededCap {
+            oversize = true
             cappedResponse = RawResponse(status: status, headers: headers,
                                           data: data, finalUrl: finalUrl,
-                                          oversize: oversize)
+                                          oversize: true)
         }
         lock.unlock()
         if let cappedResponse {
@@ -541,11 +540,19 @@ private final class FetchDelegate: NSObject, URLSessionDataDelegate,
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
-        if error != nil && status == 0 {
+        // Read `oversize` under the lock. Cancelling at the byte cap races
+        // this callback with the cap path; hardcoding `oversize: false`
+        // reported a cut body as complete whenever this callback won.
+        lock.lock()
+        let flagged = oversize
+        let snapshot = RawResponse(status: status, headers: headers, data: data,
+                                   finalUrl: finalUrl, oversize: flagged)
+        let httpStatus = status
+        lock.unlock()
+        if error != nil && httpStatus == 0 && !flagged {
             finish(nil)
         } else {
-            finish(RawResponse(status: status, headers: headers, data: data,
-                               finalUrl: finalUrl, oversize: false))
+            finish(snapshot)
         }
     }
 }
@@ -624,7 +631,7 @@ enum Net {
                     cancelled: (() -> Bool)? = nil,
                     desktopUa: Bool = false,
                     extraHeaders: [String: String] = [:])
-        async -> (status: Int, body: String, finalUrl: String)? {
+        async -> (status: Int, body: String, finalUrl: String, truncated: Bool)? {
         let startedAt = Date()
         guard await pageGate.acquire(timeout: queueTimeout ?? timeout) else { return nil }
         defer { pageGate.release() }
@@ -648,9 +655,13 @@ enum Net {
             return nil
         }
         captureCookies(url: url, respHeaders: r.headers)
-        if r.status < 200 || r.status >= 400 { return nil }
+        if r.status < 200 || r.status >= 400 {
+            Diag.note("net.get.httpStatus", NSError(domain: "http", code: r.status),
+                      status: r.status)
+            return nil
+        }
         let body = String(decoding: r.data, as: UTF8.self) // allowMalformed
-        return (r.status, body, r.finalUrl.isEmpty ? url : r.finalUrl)
+        return (r.status, body, r.finalUrl.isEmpty ? url : r.finalUrl, r.oversize)
     }
 
     /// POST a JSON body (per-site player APIs). Same gate, cookie jar

@@ -99,8 +99,10 @@ final class AppDiagnostics: NSObject, MXMetricManagerSubscriber {
                          forKey: memoryWarningCountKey)
         }
         record("Memory warning received")
-        SearchEngine.shared.handleMemoryWarning()
-        record("Search work stopped for memory pressure")
+        // SearchEngine.handleMemoryWarning is invoked only from
+        // AppDelegate.applicationDidReceiveMemoryWarning. This observer
+        // fires for the same warning; calling the handler here as well
+        // bumps the search generation twice.
     }
 
     func recordAppState(_ state: String) {

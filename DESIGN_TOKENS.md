@@ -1,19 +1,55 @@
-# NOIR — Design Tokens (extracted from Flutter source)
+# NOIR — Design Tokens
 
-Source: `~/workspace/noir-latest/lib/`. Every value below is copied from the
-Dart file cited. Flutter `Color(0xAARRGGBB)` → SwiftUI sRGB hex `#RRGGBB` +
-alpha. Font weights are Flutter `FontWeight.wNNN` (system font = SF on iOS).
-Line-height = Flutter `height` multiplier. Letter-spacing in points.
+Swift (`NOIR/Theme.swift`, `Dock.swift`, `TopBar.swift`, `Glass.swift`) is
+the source of truth. The Flutter extract below is historical. Where they
+disagree, the Swift value wins.
+
+## Current contract (2026-12-26)
+
+- Dark is the designed appearance. Light is a real second palette (Settings
+  → Appearance), not a stub: `N.dark` flips every token that has a light
+  value. Do not ship a half-applied light theme.
+- Background `#0A0A0B` (matte, not pure black). Pure black is the video
+  canvas only. Signal red `#FF1E3C` is for the selected tab, focus, primary
+  buttons, and the wordmark period. It is not a fill, glow, gradient, or
+  selection capsule.
+- Tab bar: full width, opaque `N.bg`, 49pt plus the home-indicator inset,
+  hairline on top. No floating dock, no glass, no drag-to-select.
+- Navigation and the search field are opaque `N.bg`. Content must not show
+  through them.
+- Liquid Glass stays on player controls, the toast, and over-video buttons.
+- Signature: the wordmark ends in one signal-red period (`NOIR.`). That is
+  the only red punctuation. It is recognisable without a logo tile, and
+  deleting the period removes it.
+- Type is SF Pro via `N.scaled` / `UIFontMetrics` (Dynamic Type, one curve).
+  Durations and counts use tabular figures at the call site.
+- Spacing unit is 4. Named steps in use: 8, 12, 16 (`Layout.margin` on
+  phone), 20. Corners are continuous: field 12, artwork 16, button 16,
+  grouped card 18.
+- Motion: `Motion.quick` 120ms, `Motion.normal` 220ms, selection spring
+  response 0.34 / damping 0.82. Reduce Motion removes the tab-bar
+  animation. Haptics: selection on tab change and search-row tap, medium
+  when haptics are turned on. Not on scroll.
+
+### App icon (spec only — artwork not regenerated)
+
+The catalog has iPhone 20/29/40/60 pt @2x and @3x plus 1024 marketing.
+There is no iPad idiom and no iOS 18 dark/tinted appearance. The mark is a
+red angular N on matte black. At 29pt the stroke is still one shape, not a
+blur. Direction: keep a single geometric N, stroke thick enough to survive
+29pt, `#0A0A0B` field, `#FF1E3C` mark, no word, no gradient, no glow.
+Clear space: one stroke-width around the mark inside the icon mask.
+Final art is BLOCKED on a designer export into the appiconset.
 
 ## 1. Colors
 
-### 1.1 Palette (`theme.dart`, class `N`)
+### 1.1 Palette (`Theme.swift`, enum `N`)
 | Token | Dark | Light | Role |
 |---|---|---|---|
 | `red` | `#FF1E3C` | `#FF1E3C` | signal red (tint, active states) |
 | `redDark` | `#D90429` | `#D90429` | fills carrying white text |
-| `bg` | `#0B0B0D` | `#FFFFFF` | feed background (Home/Search) |
-| `groupBg` | `#0B0B0D` | `#F2F2F7` | grouped background (Settings/Library) |
+| `bg` | `#0A0A0B` | `#FFFFFF` | feed background (Home/Search). Swift value. The old Flutter extract `#0B0B0D` is not used. |
+| `groupBg` | `#0A0A0B` | `#F2F2F7` | grouped background (Settings/Library). Same matte as `bg` in dark. |
 | `surface` | `#1A1A1E` | `#FFFFFF` | grouped rows |
 | `surface2` | `#2C2C2E` | `#E5E5EA` | image placeholders, inactive switch track |
 | `fill` | `#1D1D1F` | `#EEEEF0` | search field, chips, segmented track |

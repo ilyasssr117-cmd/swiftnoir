@@ -481,7 +481,9 @@ enum Streams {
         let profile = profileForHost(hostOf(pageUrl))
         if let profile, kDedicatedProfiles.contains(profile) {
             // Dedicated extractor produced nothing: do not guess.
-            Diag.note("streams.dedicatedEmpty.\(profile)",
+            // Stage name stays generic — profile ids embed source names
+            // and this string is shown in Diagnostics.
+            Diag.note("streams.dedicatedEmpty",
                       NSError(domain: "streams", code: 1))
             return Resolved([], embed)
         }
@@ -536,7 +538,7 @@ enum Streams {
             if !own.isEmpty {
                 candidates = own
             } else {
-                Diag.note("streams.profileFieldMissing.\(profile)",
+                Diag.note("streams.profileFieldMissing",
                           NSError(domain: "streams", code: 1))
             }
         }

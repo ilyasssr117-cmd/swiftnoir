@@ -22,8 +22,10 @@ struct SettingsView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
+            ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
+                    Color.clear.frame(height: 0).id("settingsTop")
                     group("Appearance") {
                         row(icon: "circle.lefthalf.filled",
                             title: "Appearance",
@@ -158,6 +160,11 @@ struct SettingsView: View {
                 .scrollOffsetMarker()
             }
             .noirScrollTracking(offset: $scrollOffset, minimized: $dockMinimized)
+            .onReceive(NotificationCenter.default.publisher(for: .noirScrollToTop)) { note in
+                guard note.object as? Int == NoirTab.settings.rawValue else { return }
+                withAnimation(nil) { proxy.scrollTo("settingsTop", anchor: .top) }
+            }
+            }
             NavBar(title: "Settings", grouped: true, shrink: scrollOffset / 10)
         }
         .background(N.groupBg.ignoresSafeArea())

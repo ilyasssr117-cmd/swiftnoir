@@ -54,13 +54,14 @@ struct SourceDef: Hashable, Sendable {
             slug = dartEncodeComponent(
                 q.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         }
-        let plus = q.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "\\s+", with: "+",
-                                  options: .regularExpression)
-        var out = t.replacingOccurrences(of: "{q}", with: enc)
+        let plus = enc
+        // Resolve template control tokens before inserting encoded query text.
+        // A literal "{page}" in the user's query must remain query data.
+        var out = t
+        if let page { out = out.replacingOccurrences(of: "{page}", with: "\(page)") }
+        out = out.replacingOccurrences(of: "{q}", with: enc)
             .replacingOccurrences(of: "{slug}", with: slug)
             .replacingOccurrences(of: "{plus}", with: plus)
-        if let page { out = out.replacingOccurrences(of: "{page}", with: "\(page)") }
         return out
     }
 

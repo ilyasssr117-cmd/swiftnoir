@@ -56,7 +56,8 @@ enum N {
 
     static let rCard: CGFloat = 16  // continuous artwork corner
     static let rField: CGFloat = 12
-    static let dockBar: CGFloat = 58 // floating glass dock height
+    /// Opaque tab-bar content height. The bar is not a floating dock.
+    static let dockBar: CGFloat = 49
 
     // Text styles (theme.dart), Dynamic Type scaled. Dart respects the
     // system text scale fully, with no cap (main.dart), and every style
@@ -161,13 +162,10 @@ enum Layout {
     static var safeTop: CGFloat { keyWindow?.safeAreaInsets.top ?? 0 }
     static var safeBottom: CGFloat { keyWindow?.safeAreaInsets.bottom ?? 0 }
 
-    /// Gap between the floating dock and the screen's bottom edge.
-    static var dockBottomGap: CGFloat { safeBottom > 14 ? safeBottom - 4 : 10 }
-
-    /// Bottom padding that keeps scrolling content clear of the dock.
-    /// +40 (was +24): on the phone the last row / pager still sat
-    /// half under the dock at full scroll (2026-12-23 review).
-    static var dockInset: CGFloat { N.dockBar + dockBottomGap + 40 }
+    /// Bottom padding so the last row clears the opaque tab bar.
+    /// The bar draws its own home-indicator inset; this adds the bar
+    /// height plus that inset plus a 12pt gap.
+    static var dockInset: CGFloat { N.dockBar + safeBottom + 12 }
 
     private static var keyWindow: UIWindow? {
         UIApplication.shared.connectedScenes
@@ -242,7 +240,7 @@ struct ToastHost: ViewModifier {
                 // double-count safeBottom. ignoresSafeArea below
                 // makes these values measure from the screen edge.
                 .padding(.bottom, center.aboveDock
-                    ? Layout.dockBottomGap + N.dockBar + 14
+                    ? Layout.safeBottom + N.dockBar + 14
                     : Layout.safeBottom + 18)
                 .ignoresSafeArea(.container, edges: .bottom)
                 .allowsHitTesting(false)

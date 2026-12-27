@@ -28,8 +28,10 @@ struct LibraryView: View {
             : list.isEmpty
 
         ZStack(alignment: .top) {
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
+                    Color.clear.frame(height: 0).id("libraryTop")
                     NoirSegmented(value: tab, options: [
                         (0, "Favorites"), (1, "History"), (2, "Downloads"),
                     ]) { tab = $0 }
@@ -66,6 +68,11 @@ struct LibraryView: View {
                 .scrollOffsetMarker()
             }
             .noirScrollTracking(offset: $scrollOffset, minimized: $dockMinimized)
+            .onReceive(NotificationCenter.default.publisher(for: .noirScrollToTop)) { note in
+                guard note.object as? Int == NoirTab.library.rawValue else { return }
+                withAnimation(nil) { proxy.scrollTo("libraryTop", anchor: .top) }
+            }
+            }
             NavBar(title: "Library", shrink: scrollOffset / 10)
         }
         .background(N.bg.ignoresSafeArea())
