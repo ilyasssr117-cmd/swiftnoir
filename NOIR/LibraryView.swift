@@ -1,13 +1,9 @@
 import SwiftUI
 
-// Library tab — port of library.dart. Favorites / History / Downloads
-// segmented; swipe or trash deletes one entry; active downloads show
-// status, progress and pause/resume/cancel; completed downloads play
-// from disk, save to Photos, share, or delete after confirmation.
+// Library tab. Favorites / History / Downloads.
 
 struct LibraryView: View {
     @Binding var dockMinimized: Bool
-
     @State private var tab = 0 // 0 favorites, 1 history, 2 downloads
     @State private var deleting: Set<String> = []
     @State private var confirmDelete: VideoItem?
@@ -64,7 +60,6 @@ struct LibraryView: View {
                         Spacer().frame(height: Layout.dockInset)
                     }
                 }
-                .padding(.top, navBarRestingHeight)
                 .scrollOffsetMarker()
             }
             .noirScrollTracking(offset: $scrollOffset, minimized: $dockMinimized)
@@ -73,11 +68,8 @@ struct LibraryView: View {
                 withAnimation(nil) { proxy.scrollTo("libraryTop", anchor: .top) }
             }
             }
-            NavBar(title: "Library", shrink: scrollOffset / 10)
         }
         .background(N.bg.ignoresSafeArea())
-        .ignoresSafeArea(edges: .top)
-        .toolbar(.hidden, for: .navigationBar)
         .alert("Delete Download?",
                isPresented: Binding(get: { confirmDelete != nil },
                                     set: { if !$0 { confirmDelete = nil } }),

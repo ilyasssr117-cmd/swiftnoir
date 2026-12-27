@@ -1,14 +1,13 @@
 import SwiftUI
 
-// Liquid Glass — player controls, toast, and over-video buttons only.
-// Tab bars and scrolling content stay opaque matte black so titles
-// never show through. Do not use this on feeds or the tab bar.
+// Liquid Glass — control layer only: floating dock, player controls,
+// toast, over-video buttons. Content stays opaque; never on feeds.
 //
 // Two layers, strictly separated:
 // - Content layer: layered solid surfaces (N.bg, N.surface, N.fill) —
 //   readable, cheap, never blurred.
-// - Control layer: player controls, the toast, and over-video buttons.
-//   Tab bars and top bars are opaque. Backdrop blur stays off feeds.
+// - Control layer: floating dock, player controls, toast, buttons.
+//   Backdrop blur stays off feeds.
 //   Glass still uses a translucent tint, a diagonal light edge, and
 //   a 1px rim, and only on that control layer.
 //

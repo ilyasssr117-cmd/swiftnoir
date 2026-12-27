@@ -257,9 +257,6 @@ struct SectionTitle: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                .fill(N.red)
-                .frame(width: 3, height: 16)
             Text(text)
                 .font(N.head)
                 .lineSpacing(N.headLineSpacing)

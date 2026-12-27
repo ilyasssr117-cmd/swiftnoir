@@ -185,7 +185,7 @@ private struct RootView: View {
         let _ = { N.dark = colorScheme == .dark }()
         Group {
             if store.ageConfirmed {
-                ShellView()
+                MainTabView()
             } else {
                 AgeGateView()
             }
@@ -234,42 +234,34 @@ private struct AgeGateView: View {
     }
 }
 
-/// Four tabs, state preserved, floating glass dock that minimizes on
-/// scroll and hides under the keyboard and pushed watch pages.
-private struct ShellView: View {
+/// Four tabs on the system TabView: on iOS 26/27 the tab bar is the
+/// floating Liquid Glass control layer and minimizes on scroll;
+/// older iOS gets the classic system bar. Reselect pops to root or
+/// scrolls to top; noirTabActive gates prefetch to the visible tab.
+private struct MainTabView: View {
     @State private var tab: NoirTab = .home
-    @State private var visited: Set<NoirTab> = [.home]
+    @State private var paths: [NoirTab: [WatchRoute]] = [:]
     @State private var minimized = false
     @State private var keyboardUp = false
-    @State private var paths: [NoirTab: [WatchRoute]] = [:]
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            // Exactly one page visible/hit-testable; the rest stay
-            // mounted offstage (state kept: scroll position, feeds).
-            ForEach(NoirTab.allCases.filter { visited.contains($0) }, id: \.self) { t in
-                NavigationStack(path: pathBinding(t)) {
-                    page(t)
-                        .background(SwipeBackEnabler())
-                        .navigationDestination(for: WatchRoute.self) { route in
-                            WatchView(video: route.video, related: route.related)
-                                .background(SwipeBackEnabler())
-                        }
-                }
-                .environment(\.noirTabActive, t == tab)
-                .opacity(t == tab ? 1 : 0)
-                .allowsHitTesting(t == tab)
-                .accessibilityHidden(t != tab)
+            TabView(selection: selectionBinding) {
+                tabStack(.home, title: "Home", icon: "house") { HomeView(dockMinimized: $minimized) }
+                tabStack(.search, title: "Search", icon: "magnifyingglass") { SearchView(dockMinimized: $minimized) }
+                tabStack(.library, title: "Library", icon: "square.stack.3d.up") { LibraryView(dockMinimized: $minimized) }
+                tabStack(.settings, title: "Settings", icon: "gearshape") { SettingsView(dockMinimized: $minimized) }
             }
-            // The keyboard covers the dock, as in system apps; a
-            // pushed watch page covers it too (root-navigator push).
+            .tint(N.red)
+            // Floating glass dock replaces the system bar on every
+            // iOS version (Telegram/iOS 27 look on iOS 18 too).
+            // Hidden under the keyboard and on pushed watch pages.
             if !keyboardUp && (paths[tab] ?? []).isEmpty {
                 NoirDock(selected: $tab, minimized: minimized) { select($0) }
+                    .padding(.bottom, 8)
                     .transition(.opacity)
             }
         }
-        .background(N.bg.ignoresSafeArea())
         .onReceive(NotificationCenter.default.publisher(
             for: UIResponder.keyboardWillShowNotification)) { _ in
             keyboardUp = true
@@ -280,23 +272,11 @@ private struct ShellView: View {
         }
     }
 
-    @ViewBuilder
-    private func page(_ t: NoirTab) -> some View {
-        switch t {
-        case .home: HomeView(dockMinimized: $minimized)
-        case .search: SearchView(dockMinimized: $minimized)
-        case .library: LibraryView(dockMinimized: $minimized)
-        case .settings: SettingsView(dockMinimized: $minimized)
-        }
-    }
-
-    private func pathBinding(_ t: NoirTab) -> Binding<[WatchRoute]> {
-        Binding(get: { paths[t] ?? [] }, set: { paths[t] = $0 })
+    private var selectionBinding: Binding<NoirTab> {
+        Binding(get: { tab }, set: { select($0) })
     }
 
     private func select(_ t: NoirTab) {
-        // HIG: reselecting the current tab pops to its root, or scrolls
-        // to the top when already at the root.
         if t == tab {
             if !(paths[t] ?? []).isEmpty {
                 paths[t] = []
@@ -305,12 +285,37 @@ private struct ShellView: View {
             }
             return
         }
-        visited.insert(t)
-        withAnimation(Motion.selectionSpring) { tab = t }
+        tab = t
+        minimized = false
         AppDiagnostics.shared.record("Tab selected", details: [
             "tab": String(describing: t)
         ])
         Haptics.play(.selection)
-        minimized = false
+    }
+
+    @ViewBuilder
+    private func tabStack<Content: View>(
+        _ t: NoirTab, title: String, icon: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        NavigationStack(path: pathBinding(t)) {
+            content()
+                .background(SwipeBackEnabler())
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.large)
+                .navigationDestination(for: WatchRoute.self) { route in
+                    WatchView(video: route.video, related: route.related)
+                        .background(SwipeBackEnabler())
+                }
+        }
+        .environment(\.noirTabActive, t == tab)
+        .toolbar(.hidden, for: .tabBar)
+        .tabItem { Label(title, systemImage: icon) }
+        .tag(t)
+    }
+
+    private func pathBinding(_ t: NoirTab) -> Binding<[WatchRoute]> {
+        Binding(get: { paths[t] ?? [] }, set: { paths[t] = $0 })
     }
 }
+

@@ -1,12 +1,9 @@
 import SwiftUI
 
-// Search tab — port of search_page.dart. Live results as you type
-// (700ms debounce, 3-letter minimum), recent searches with prefix
-// suggestions, numbered pagination with visited pages cached exactly.
+// Search tab. Live results, recent searches, numbered pagination.
 
 struct SearchView: View {
     @Binding var dockMinimized: Bool
-
     private static let minLength = 3
 
     @State private var text = ""
@@ -57,33 +54,17 @@ struct SearchView: View {
                         Color.clear.frame(height: 0).id("searchTop")
                         content(proxy: proxy)
                     }
-                    // NavBar + sticky field (44 + 8 + 8) stay pinned
-                    // above the scroll view, so the query is always
-                    // editable without scrolling back to the top
-                    // (Flutter scrolls the field away — same flaw;
-                    // this is the minimal fix).
-                    .padding(.top, navBarRestingHeight + 60)
                     .scrollOffsetMarker()
                 }
+                .noirScrollTracking(offset: $scrollOffset, minimized: $dockMinimized)
                 .scrollDismissesKeyboard(.immediately)
-                .noirScrollTracking(offset: $scrollOffset,
-                                    minimized: $dockMinimized)
                 .onReceive(NotificationCenter.default.publisher(for: .noirScrollToTop)) { note in
                     guard note.object as? Int == NoirTab.search.rawValue else { return }
                     withAnimation(nil) { proxy.scrollTo("searchTop", anchor: .top) }
                 }
             }
-            VStack(spacing: 0) {
-                NavBar(title: "Search", shrink: scrollOffset / 10)
-                field
-                    .padding(.horizontal, Layout.margin)
-                    .padding(.vertical, 8)
-                    .background(N.bg)
-            }
         }
         .background(N.bg.ignoresSafeArea())
-        .ignoresSafeArea(edges: .top)
-        .toolbar(.hidden, for: .navigationBar)
         .onChange(of: tabActive) { active in
             if !active {
                 loadTask?.cancel()
@@ -181,16 +162,11 @@ struct SearchView: View {
                     .transition(.opacity)
                 }
             }
-            .frame(height: 44)
+            .frame(height: 36)
             .contentShape(Rectangle())
             .onTapGesture { focused = true }
             .background(N.fill)
-            .overlay {
-                RoundedRectangle(cornerRadius: N.rField, style: .continuous)
-                    .strokeBorder(focused ? N.red.opacity(0.8) : .clear,
-                                  lineWidth: focused ? 1.2 : 0.5)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: N.rField, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .animation(Motion.normalAnim, value: focused)
             .animation(Motion.quickAnim, value: text.isEmpty)
 

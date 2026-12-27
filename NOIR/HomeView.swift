@@ -1,12 +1,9 @@
 import SwiftUI
 
-// Home tab — port of home.dart. Category chips, Continue Watching,
-// "Latest <Category>" grid, numbered pagination with visited pages
-// cached exactly as left (no refetch, no reorder).
+// Home tab. Category chips, Continue Watching, numbered pagination.
 
 struct HomeView: View {
     @Binding var dockMinimized: Bool
-
     @State private var category = kCategories[0]
     @State private var videos: [VideoItem] = []
     @State private var loading = true
@@ -66,11 +63,9 @@ struct HomeView: View {
                             }
                         }
                     }
-                    .padding(.top, navBarRestingHeight)
                     .scrollOffsetMarker()
                 }
-                .noirScrollTracking(offset: $scrollOffset,
-                                    minimized: $dockMinimized)
+                .noirScrollTracking(offset: $scrollOffset, minimized: $dockMinimized)
                 .onReceive(NotificationCenter.default.publisher(for: .noirScrollToTop)) { note in
                     guard note.object as? Int == NoirTab.home.rawValue else { return }
                     withAnimation(nil) { proxy.scrollTo("homeTop", anchor: .top) }
@@ -82,11 +77,8 @@ struct HomeView: View {
                     load(category)
                 }
             }
-            NavBar(title: "Home", shrink: scrollOffset / 10)
         }
         .background(N.bg.ignoresSafeArea())
-        .ignoresSafeArea(edges: .top)
-        .toolbar(.hidden, for: .navigationBar)
         .task {
             guard tabActive else { return }
             if !donePages.contains(page) { load(category, page: page) }

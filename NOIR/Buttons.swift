@@ -121,10 +121,10 @@ struct NoirButton: View {
             .padding(.horizontal, tertiary ? 12 : (compact ? 14 : 20))
             .background(bg)
             .overlay {
-                RoundedRectangle(cornerRadius: Radii.button, style: .continuous)
+                Capsule(style: .continuous)
                     .strokeBorder(border, lineWidth: 0.5)
             }
-            .clipShape(RoundedRectangle(cornerRadius: Radii.button, style: .continuous))
+            .clipShape(Capsule(style: .continuous))
             .animation(Motion.quickAnim, value: loading)
         }
     }
@@ -144,13 +144,10 @@ struct NoirChip: View {
                   onTap: onPressed) {
             Text(label)
                 .font(N.scaled(13.5, weight: selected ? .bold : .medium))
-                .foregroundColor(selected ? .white : N.text)
-                .padding(.horizontal, 13)
+                .foregroundColor(selected ? N.bg : N.text)
+                .padding(.horizontal, 14)
                 .frame(maxHeight: .infinity)
-                .background(selected ? N.redDark : N.fill)
-                .overlay {
-                    Capsule().strokeBorder(selected ? .clear : N.line, lineWidth: 0.5)
-                }
+                .background(selected ? N.text : N.fill)
                 .clipShape(Capsule())
                 .animation(Motion.normalAnim, value: selected)
         }
@@ -219,70 +216,24 @@ struct PageBackButton: View {
     }
 }
 
-/// Segmented control: neutral thumb (white in light, system gray in
-/// dark), selected label in full contrast. Same on every screen.
+/// Segmented control: the system Picker, native iOS behavior and look.
 struct NoirSegmented<T: Hashable>: View {
     var value: T
     var options: [(T, String)]
     var onChanged: (T) -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     var body: some View {
-        let index = max(options.firstIndex { $0.0 == value } ?? 0, 0)
-        GeometryReader { geo in
-            let w = geo.size.width / CGFloat(max(options.count, 1))
-            ZStack(alignment: .leading) {
-                // One sliding thumb, no separators between segments.
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(N.dark ? Color(hex: 0x636366) : .white)
-                    .shadow(color: .black.opacity(0.18), radius: 3.5, x: 0, y: 2)
-                    .frame(width: w)
-                    .offset(x: CGFloat(index) * w)
-                    .animation(reduceMotion ? nil : Motion.curve(0.26), value: index)
-                HStack(spacing: 0) {
-                    ForEach(Array(options.enumerated()), id: \.offset) { _, option in
-                        Pressable(semanticLabel: option.1, onTap: {
-                            if option.0 == value { return }
-                            Haptics.play(.selection)
-                            onChanged(option.0)
-                        }) {
-                            Text(option.1)
-                                .font(.system(size: 13,
-                                              weight: option.0 == value ? .semibold : .medium))
-                                .foregroundColor(option.0 == value ? N.text : N.sub)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .frame(width: w, height: 32)
-                                .contentShape(Rectangle())
-                                .animation(reduceMotion ? nil : .easeInOut(duration: 0.2),
-                                           value: value)
-                        }
-                    }
-                }
+        Picker("", selection: Binding(get: { value }, set: { newValue in
+            if newValue != value {
+                Haptics.play(.selection)
+                onChanged(newValue)
+            }
+        })) {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                Text(option.1).tag(option.0)
             }
         }
-        .frame(height: 32)
-        .padding(3)
-        .background(N.fill)
-        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-    }
-}
-
-extension DynamicTypeSize {
-    /// Rough text-scale factor vs the default (.large), for the Dart
-    /// `textScaler.scale(16) / 16` button-height rule.
-    var noirScale: CGFloat {
-        switch self {
-        case .xSmall: return 0.82
-        case .small: return 0.88
-        case .medium: return 0.94
-        case .large: return 1
-        case .xLarge: return 1.12
-        case .xxLarge: return 1.24
-        case .xxxLarge: return 1.35
-        default: return 1.6 // accessibility sizes
-        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
     }
 }

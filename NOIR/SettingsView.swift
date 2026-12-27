@@ -1,12 +1,9 @@
 import SwiftUI
 
-// Settings tab — port of settings.dart. Grouped list: Appearance,
-// Playback, Storage & Data, wordmark footer. Pickers are iOS action
-// sheets; clears confirm via action sheet (Clear Cache does not).
+// Settings tab.
 
 struct SettingsView: View {
     @Binding var dockMinimized: Bool
-
     @State private var scrollOffset: CGFloat = 0
     @State private var cacheSize: Int?
     @State private var picker: PickerKind?
@@ -155,7 +152,6 @@ struct SettingsView: View {
                     Spacer().frame(height: 40)
                 }
                 .padding(.horizontal, Layout.margin)
-                .padding(.top, navBarRestingHeight + 8)
                 .padding(.bottom, Layout.dockInset)
                 .scrollOffsetMarker()
             }
@@ -165,11 +161,8 @@ struct SettingsView: View {
                 withAnimation(nil) { proxy.scrollTo("settingsTop", anchor: .top) }
             }
             }
-            NavBar(title: "Settings", grouped: true, shrink: scrollOffset / 10)
         }
         .background(N.groupBg.ignoresSafeArea())
-        .ignoresSafeArea(edges: .top)
-        .toolbar(.hidden, for: .navigationBar)
         .task {
             guard tabActive else { return }
             cacheSize = await cacheSizeBytes()
@@ -242,9 +235,8 @@ struct SettingsView: View {
     private func group<Content: View>(_ title: String,
                                       @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(title.uppercased())
-                .font(N.scaled(12, weight: .semibold))
-                .tracking(0.8)
+            Text(title)
+                .font(N.scaled(13, weight: .regular))
                 .foregroundColor(N.sub)
                 .padding(.leading, 6)
                 .padding(.bottom, 7)
@@ -285,10 +277,10 @@ struct SettingsView: View {
                   semanticLabel: title, onTap: onTap) {
             HStack(spacing: 12) {
                 Image(systemName: icon)
-                    .font(.system(size: 17))
-                    .foregroundColor(N.red)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(destructive ? N.red : .white)
                     .frame(width: 29, height: 29)
-                    .background(N.red.opacity(0.14))
+                    .background(destructive ? N.red.opacity(0.14) : Color.gray.opacity(0.55))
                     .clipShape(RoundedRectangle(cornerRadius: 8,
                                                 style: .continuous))
                 VStack(alignment: .leading, spacing: 0) {

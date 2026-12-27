@@ -1,11 +1,7 @@
 import SwiftUI
 import UIKit
 
-// Watch page — port of watch.dart. All controls live INSIDE the video
-// (PlayerView). This page owns resolution: a downloaded copy plays
-// from disk; otherwise Streams.resolve, embed fallback, failed state
-// with Retry. Quality switching / watchdog / fullscreen live in
-// PlayerView, which receives the resolved candidates + embed.
+// Watch page.
 
 struct WatchView: View {
     @State private var video: VideoItem
@@ -35,11 +31,10 @@ struct WatchView: View {
                 && !$0.thumb.trimmingCharacters(in: .whitespaces).isEmpty
         }
         VStack(spacing: 0) {
-            NoirTopBar { Wordmark(mark: 24) }
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 0) {
-                        Color.clear.frame(height: 0).id("watchTop")
+                        Color.clear.frame(height: Layout.safeTop).id("watchTop")
                         surface
                             .aspectRatio(16 / 9, contentMode: .fit)
                             .background(Color.black)
@@ -76,6 +71,13 @@ struct WatchView: View {
         .background(N.bg.ignoresSafeArea())
         .ignoresSafeArea(edges: .top)
         .toolbar(.hidden, for: .navigationBar)
+        // No top bar, no centered logo (Android feel). One floating
+        // glass back button over the video, iOS 27 style.
+        .overlay(alignment: .topLeading) {
+            PageBackButton()
+                .padding(.leading, 16)
+                .padding(.top, Layout.safeTop + 8)
+        }
         .onAppear {
             // Deferred in Dart so addHistory's notify cannot land
             // during the push; onAppear is already after it.

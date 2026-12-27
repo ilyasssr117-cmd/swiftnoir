@@ -1,13 +1,18 @@
 import SwiftUI
 import UIKit
 
-// NOIR design tokens — port of theme.dart. Layered matte-black surfaces
-// (pure black reserved for the video canvas), system grays, hairline
-// separators, one signal-red tint, system type. Nothing decorative.
-// Values: see DESIGN_TOKENS.md.
+// NOIR design tokens. Matte black surfaces, signal red accent, SF Pro via Dynamic Type.
+
+
+
+
+
+
+
+
 
 extension Color {
-    /// 0xRRGGBB literal, matching the Dart `Color(0xFFRRGGBB)` tokens.
+    /// 0xRRGGBB literal, 
     init(hex: UInt32, alpha: Double = 1) {
         self.init(
             .sRGB,
@@ -19,7 +24,7 @@ extension Color {
     }
 }
 
-/// Global palette, mirroring Dart `N`. `dark` is set once from the
+/// Global palette, `dark` is set once from the
 /// effective color scheme by the app root (never as a side effect of
 /// building a theme — that was the Dark-selected-but-light-UI bug).
 /// Views read `@Environment(\.colorScheme)` so a Dark/Light switch
@@ -59,7 +64,7 @@ enum N {
     /// Opaque tab-bar content height. The bar is not a floating dock.
     static let dockBar: CGFloat = 49
 
-    // Text styles (theme.dart), Dynamic Type scaled. Dart respects the
+    // Text styles Dynamic Type scaled. Dart respects the
     // system text scale fully, with no cap (main.dart), and every style
     // scales by the same factor, so all sizes go through the one
     // `.body` UIFontMetrics curve (no maximumPointSize cap) instead of
@@ -67,7 +72,7 @@ enum N {
     // `UIFontMetrics` reads the current content-size category when the
     // font is built; RootView observes `dynamicTypeSize` so the tree
     // rebuilds (and these rebuild) when the setting changes.
-    // Tracking stays at the call site (`.tracking(...)`), as in Dart.
+    // Tracking stays at the call site (`.tracking(...)`), 
     static func scaledSize(_ size: CGFloat) -> CGFloat {
         UIFontMetrics(forTextStyle: .body).scaledValue(for: size)
     }
