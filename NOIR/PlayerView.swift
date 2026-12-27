@@ -1034,13 +1034,25 @@ private struct PlayerSurfaceView: View {
     @ObservedObject var model: PlayerModel
     var video: VideoItem
     var fullscreen: Bool
+    /// Portrait 9:16 fill (pull-down): video covers the whole screen.
+    var portraitFull = false
     /// Safe-area insets captured before ignoresSafeArea (fullscreen).
     var safeInsets: EdgeInsets?
     var onClose: () -> Void
     var onFullscreen: () -> Void
 
     @State private var controls = true
-    @State private var cover = false
+    @State private var cover: Bool
+    init(model: PlayerModel, video: VideoItem, fullscreen: Bool,
+         portraitFull: Bool = false, safeInsets: EdgeInsets? = nil,
+         onClose: @escaping () -> Void,
+         onFullscreen: @escaping () -> Void) {
+        self.model = model; self.video = video
+        self.fullscreen = fullscreen; self.portraitFull = portraitFull
+        self.safeInsets = safeInsets; self.onClose = onClose
+        self.onFullscreen = onFullscreen
+        _cover = State(initialValue: portraitFull)
+    }
     @State private var flash: String?
     @State private var flashForward: Bool?
     @State private var skipTotal = 0
@@ -1319,6 +1331,7 @@ struct PlayerView: View {
 
     @StateObject private var model: PlayerModel
     @State private var showFullscreen = false
+    @State private var showPortrait = false
 
     init(video: VideoItem, candidates: [StreamCandidate], embed: String?,
          localFile: URL?, startupBeganAt: Date = Date(),
@@ -1347,6 +1360,17 @@ struct PlayerView: View {
                               model.fullscreenOpen = true
                               showFullscreen = true
                           })
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 30)
+                    .onEnded { v in
+                        // Pull down on the video: portrait 9:16 fullscreen.
+                        guard model.ready,
+                              v.translation.height > 70,
+                              abs(v.translation.height) > abs(v.translation.width) * 1.5
+                        else { return }
+                        model.fullscreenOpen = true
+                        showPortrait = true
+                    })
             .onAppear {
                 model.onEnded = onEnded
                 model.start()
@@ -1354,7 +1378,14 @@ struct PlayerView: View {
             .onDisappear {
                 // Teardown on disappear — but not when the fullscreen
                 // cover is what covered us.
-                if !showFullscreen { model.teardown() }
+                if !showFullscreen && !showPortrait { model.teardown() }
+            }
+            .fullScreenCover(isPresented: $showPortrait,
+                             onDismiss: { model.fullscreenClosed() }) {
+                FullscreenPlayerView(model: model, video: video,
+                                     portrait: true) {
+                    showPortrait = false
+                }
             }
             .fullScreenCover(isPresented: $showFullscreen,
                              onDismiss: { model.fullscreenClosed() }) {
@@ -1368,11 +1399,13 @@ struct PlayerView: View {
 private struct FullscreenPlayerView: View {
     @ObservedObject var model: PlayerModel
     var video: VideoItem
+    var portrait = false
     var onClose: () -> Void
 
     var body: some View {
         GeometryReader { geo in
             PlayerSurfaceView(model: model, video: video, fullscreen: true,
+                              portraitFull: portrait,
                               safeInsets: geo.safeAreaInsets,
                               onClose: onClose, onFullscreen: {})
                 .ignoresSafeArea()
@@ -1387,13 +1420,14 @@ private struct FullscreenPlayerView: View {
                     model.refreshAspect(item: item)
                 }
                 OrientationLock.player(
-                    portrait: model.aspectRatio > 0 && model.aspectRatio < 1)
+                    portrait: portrait
+                        || (model.aspectRatio > 0 && model.aspectRatio < 1))
             }
             .onChange(of: model.aspectRatio) { ar in
                 // Aspect can land after the cover appears (track
                 // metadata); re-lock so portrait video never stays
                 // sideways in a landscape mask.
-                OrientationLock.player(portrait: ar > 0 && ar < 1)
+                OrientationLock.player(portrait: portrait || (ar > 0 && ar < 1))
             }
             .onDisappear {
                 // browseOrientation: back to portrait, edge-to-edge.

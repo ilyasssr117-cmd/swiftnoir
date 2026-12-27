@@ -35,13 +35,12 @@ struct WatchView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         Color.clear.frame(height: Layout.safeTop).id("watchTop")
-                        HStack {
-                            PageBackButton()
-                            Spacer()
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
                         surface
+                            .overlay(alignment: .topLeading) {
+                                PageBackButton()
+                                    .padding(.leading, 12)
+                                    .padding(.top, 12)
+                            }
                             .aspectRatio(16 / 9, contentMode: .fit)
                             .background(Color.black)
                             .clipShape(Rectangle())

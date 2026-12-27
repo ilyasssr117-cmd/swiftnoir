@@ -59,7 +59,7 @@ enum N {
         dark ? Color(hex: 0x141418, alpha: 0.35) : Color(hex: 0xF7F7F9, alpha: 0.60)
     }
 
-    static let rCard: CGFloat = 16  // continuous artwork corner
+    static let rCard: CGFloat = 0  // square artwork corners (user rule)
     static let rField: CGFloat = 12
     /// Opaque tab-bar content height. The bar is not a floating dock.
     static let dockBar: CGFloat = 58 // floating glass dock height
