@@ -23,6 +23,8 @@ struct NoirDock: View {
     @State private var dragging = false
     @State private var hovered: NoirTab?
     @State private var dragLeft: CGFloat?
+    @State private var lastDragX: CGFloat?
+    @State private var stretch: CGFloat = 1
 
     private struct Tab {
         let tab: NoirTab
@@ -56,26 +58,43 @@ struct NoirDock: View {
                     let selIndex = Self.tabs.firstIndex { $0.tab == indicatorTab } ?? 0
                     let left = dragging ? (dragLeft ?? CGFloat(selIndex) * w)
                                         : CGFloat(selIndex) * w
+                    // Telegram-style liquid lens: stretches with finger
+                    // speed, squashes on arrival, magnifies and tints
+                    // whatever passes under it.
+                    let lensCenter = left + w / 2
                     ZStack(alignment: .topLeading) {
-                        // Selected-state frame: soft red-tinted glass capsule.
                         RoundedRectangle(cornerRadius: Radii.dock - kDockPadding,
                                          style: .continuous)
-                            .fill(N.red.opacity(N.dark ? 0.14 : 0.10))
+                            .fill(Color.white.opacity(dragging ? 0.16 : 0.10))
                             .overlay {
                                 RoundedRectangle(cornerRadius: Radii.dock - kDockPadding,
                                                  style: .continuous)
-                                    .strokeBorder(N.red.opacity(N.dark ? 0.28 : 0.22),
-                                                  lineWidth: 0.5)
+                                    .strokeBorder(
+                                        LinearGradient(
+                                            colors: [.white.opacity(0.55),
+                                                     .white.opacity(0.08)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing),
+                                        lineWidth: 0.8)
                             }
                             .padding(.horizontal, 2)
                             .frame(width: w, height: geo.size.height - kDockPadding * 2)
+                            .scaleEffect(x: stretch,
+                                         y: dragging ? 1.06 : 1,
+                                         anchor: .center)
                             .offset(x: left, y: 0)
                             .animation(dragging || reduceMotion
                                        ? nil : Motion.curve(0.23), value: left)
+                            .animation(.spring(response: 0.32, dampingFraction: 0.62),
+                                       value: stretch)
                         HStack(spacing: 0) {
-                            ForEach(Self.tabs, id: \.tab) { t in
+                            ForEach(Array(Self.tabs.enumerated()), id: \.offset) { i, t in
+                                let center = CGFloat(i) * w + w / 2
+                                let prox = max(0, 1 - abs(center - lensCenter) / w)
                                 DockItem(icon: t.icon, label: t.label,
                                          active: indicatorTab == t.tab,
+                                         proximity: dragging ? prox
+                                             : (indicatorTab == t.tab ? 1 : 0),
                                          compact: minimized)
                                     .frame(width: w,
                                            height: geo.size.height - kDockPadding * 2)
@@ -94,6 +113,11 @@ struct NoirDock: View {
                                 if dragging, next != hovered {
                                     Haptics.play(.selection)
                                 }
+                                if let last = lastDragX {
+                                    let speed = abs(x - last)
+                                    stretch = min(1.45, 1 + speed / 90)
+                                }
+                                lastDragX = x
                                 dragging = true
                                 hovered = next
                                 dragLeft = min(max(x - w / 2, 0), innerW - w)
@@ -106,6 +130,9 @@ struct NoirDock: View {
                 }
             }
             .frame(width: width, height: height)
+            .scaleEffect(dragging && !reduceMotion ? 1.03 : 1)
+            .animation(.spring(response: 0.35, dampingFraction: 0.7),
+                       value: dragging)
             .animation(Motion.curve(dur), value: height)
             .padding(.bottom, bottom)
         }
@@ -122,6 +149,8 @@ struct NoirDock: View {
     private func endDrag(tap: Bool) {
         let target = hovered
         dragging = false
+        lastDragX = nil
+        stretch = 1
         hovered = nil
         dragLeft = nil
         guard let target else { return }
@@ -145,6 +174,7 @@ private struct DockItem: View {
     var icon: String
     var label: String
     var active: Bool
+    var proximity: CGFloat = 0
     var compact: Bool
     // Rebuild (rescale the label) when Dynamic Type changes.
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -153,9 +183,9 @@ private struct DockItem: View {
         VStack(spacing: 0) {
             Image(systemName: icon)
                 .font(.system(size: 21))
-                .foregroundColor(active ? N.red : N.faint)
-                .scaleEffect(active ? 1.08 : 1)
-                .animation(Motion.selectionSpring, value: active)
+                .foregroundColor(proximity > 0.5 ? N.red : N.faint)
+                .scaleEffect(1 + proximity * 0.22)
+                .animation(Motion.selectionSpring, value: proximity)
             if !compact {
                 Spacer().frame(height: 3)
                 // Label text scales with Dynamic Type like Dart's Text
@@ -166,7 +196,8 @@ private struct DockItem: View {
                     .font(N.scaled(10.5, weight: active ? .bold : .medium))
                     .lineSpacing(N.lineSpacing(size: 10.5, height: 1.1))
                     .tracking(0.1)
-                    .foregroundColor(active ? N.text : N.faint)
+                    .foregroundColor(proximity > 0.5 ? N.red : N.faint)
+                    .scaleEffect(1 + proximity * 0.12)
                     .lineLimit(1)
                     .animation(Motion.selectionSpring, value: active)
             }

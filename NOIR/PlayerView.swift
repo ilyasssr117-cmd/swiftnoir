@@ -1077,7 +1077,7 @@ private struct PlayerSurfaceView: View {
                 if model.ready && model.timeToFirstFrame == nil
                     && !model.useEmbed && !model.failed {
                     ZStack {
-                        VideoThumb(video: video, targetMaxPixel: 1024)
+                        VideoThumb(video: video, targetMaxPixel: 1024, square: true)
                         Color.black.opacity(0.22)
                         if model.isPlaying || model.isBuffering {
                             ProgressView().progressViewStyle(.circular).tint(.white)
@@ -1160,7 +1160,7 @@ private struct PlayerSurfaceView: View {
             // Poster first: thumbnail under a dark veil + spinner
             // until the first frame is ready.
             ZStack {
-                VideoThumb(video: video, targetMaxPixel: 1024)
+                VideoThumb(video: video, targetMaxPixel: 1024, square: true)
                 Color.black.opacity(0.45)
                 ProgressView()
                     .progressViewStyle(.circular)
@@ -1331,12 +1331,14 @@ struct PlayerView: View {
 
     @StateObject private var model: PlayerModel
     @State private var showFullscreen = false
-    @State private var showPortrait = false
+    /// Watch page pull-down expansion asks for landscape fullscreen.
+    @Binding var fullscreenRequest: Bool
 
     init(video: VideoItem, candidates: [StreamCandidate], embed: String?,
          localFile: URL?, startupBeganAt: Date = Date(),
          onClose: @escaping () -> Void,
-         onEnded: (() -> Void)? = nil) {
+         onEnded: (() -> Void)? = nil,
+         fullscreenRequest: Binding<Bool> = .constant(false)) {
         self.video = video
         self.candidates = candidates
         self.embed = embed
@@ -1344,6 +1346,7 @@ struct PlayerView: View {
         self.startupBeganAt = startupBeganAt
         self.onClose = onClose
         self.onEnded = onEnded
+        _fullscreenRequest = fullscreenRequest
         _model = StateObject(wrappedValue: PlayerModel(
             video: video, candidates: candidates, embed: embed, localFile: localFile,
             startupBeganAt: startupBeganAt))
@@ -1360,17 +1363,12 @@ struct PlayerView: View {
                               model.fullscreenOpen = true
                               showFullscreen = true
                           })
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 30)
-                    .onEnded { v in
-                        // Pull down on the video: portrait 9:16 fullscreen.
-                        guard model.ready,
-                              v.translation.height > 70,
-                              abs(v.translation.height) > abs(v.translation.width) * 1.5
-                        else { return }
-                        model.fullscreenOpen = true
-                        showPortrait = true
-                    })
+            .onChange(of: fullscreenRequest) { want in
+                guard want, model.ready else { return }
+                fullscreenRequest = false
+                model.fullscreenOpen = true
+                showFullscreen = true
+            }
             .onAppear {
                 model.onEnded = onEnded
                 model.start()
@@ -1378,14 +1376,8 @@ struct PlayerView: View {
             .onDisappear {
                 // Teardown on disappear — but not when the fullscreen
                 // cover is what covered us.
-                if !showFullscreen && !showPortrait { model.teardown() }
+                if !showFullscreen { model.teardown() }
             }
-            .fullScreenCover(isPresented: $showPortrait,
-                             onDismiss: { model.fullscreenClosed() }) {
-                FullscreenPlayerView(model: model, video: video,
-                                     portrait: true) {
-                    showPortrait = false
-                }
             }
             .fullScreenCover(isPresented: $showFullscreen,
                              onDismiss: { model.fullscreenClosed() }) {

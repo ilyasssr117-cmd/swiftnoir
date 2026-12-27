@@ -80,6 +80,8 @@ struct Wordmark: View {
 struct VideoThumb: View {
     var video: VideoItem
     var targetMaxPixel: Int = 480
+    /// Player surfaces are square-cornered; cards stay rounded.
+    var square = false
     @State private var image: UIImage?
     @State private var finalImageOpacity = 0.0
     @State private var loadID = UUID()
@@ -116,7 +118,7 @@ struct VideoThumb: View {
                 }
             }
             .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: N.rCard, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: square ? 0 : N.rCard, style: .continuous))
         .task(id: "\(video.thumb)|\(targetMaxPixel)|\(tabActive)") {
             guard tabActive else { return }
             // Same-frame paint when the decoded poster is already in

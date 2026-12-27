@@ -33,33 +33,39 @@ enum N {
     static let red = Color(hex: 0xFF1E3C)     // NOIR signal red
     static let redDark = Color(hex: 0xD90429) // fills that carry white text
 
+    /// Kept for the few non-color branches; colors below are dynamic
+    /// trait colors, so Dark/Light flips repaint instantly everywhere
+    /// with no restart and no view rebuild.
     static var dark = true
 
-    /// Feed background (Home, Search). Layered near-black so cards,
-    /// fills and glass read as separate planes above it.
-    static var bg: Color { dark ? Color(hex: 0x0A0A0B) : .white }
-
-    /// Grouped background (Settings, Library): one step below the
-    /// grouped-row surface, so groups lift off the page.
-    static var groupBg: Color { dark ? Color(hex: 0x0A0A0B) : Color(hex: 0xF2F2F7) }
-    static var surface: Color { dark ? Color(hex: 0x1A1A1E) : .white } // grouped rows
-    static var surface2: Color { // image placeholders
-        dark ? Color(hex: 0x2C2C2E) : Color(hex: 0xE5E5EA)
-    }
-    static var fill: Color { // search field, chips, segmented
-        dark ? Color(hex: 0x1D1D1F) : Color(hex: 0xEEEEF0)
-    }
-    static var line: Color { dark ? Color(hex: 0x2E2E33) : Color(hex: 0xD8D8DE) }
-    static var text: Color { dark ? .white : .black }
-    static var sub: Color { dark ? Color(hex: 0x98989F) : Color(hex: 0x6C6C70) }
-    static var faint: Color { Color(hex: 0x8E8E93) }
-
-    /// Translucent fill of every glass surface (dock, toast).
-    static var glass: Color {
-        dark ? Color(hex: 0x141418, alpha: 0.35) : Color(hex: 0xF7F7F9, alpha: 0.60)
+    private static func dyn(_ darkHex: UInt32, _ lightHex: UInt32,
+                            alpha: Double = 1) -> Color {
+        Color(UIColor { trait in
+            let hex = trait.userInterfaceStyle == .dark ? darkHex : lightHex
+            return UIColor(
+                red: CGFloat((hex >> 16) & 0xFF) / 255,
+                green: CGFloat((hex >> 8) & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255,
+                alpha: CGFloat(alpha))
+        })
     }
 
-    static let rCard: CGFloat = 0  // square artwork corners (user rule)
+    static let bg = dyn(0x0A0A0B, 0xFFFFFF)
+    static let groupBg = dyn(0x0A0A0B, 0xF2F2F7)
+    static let surface = dyn(0x1A1A1E, 0xFFFFFF)
+    static let surface2 = dyn(0x2C2C2E, 0xE5E5EA)
+    static let fill = dyn(0x1D1D1F, 0xEEEEF0)
+    static let line = dyn(0x2E2E33, 0xD8D8DE)
+    static let text = dyn(0xFFFFFF, 0x000000)
+    static let sub = dyn(0x98989F, 0x6C6C70)
+    static let faint = Color(hex: 0x8E8E93)
+    static let glass = Color(UIColor { trait in
+        trait.userInterfaceStyle == .dark
+            ? UIColor(red: 0x14/255, green: 0x14/255, blue: 0x18/255, alpha: 0.35)
+            : UIColor(red: 0xF7/255, green: 0xF7/255, blue: 0xF9/255, alpha: 0.60)
+    })
+
+    static let rCard: CGFloat = 16  // continuous artwork corner
     static let rField: CGFloat = 12
     /// Opaque tab-bar content height. The bar is not a floating dock.
     static let dockBar: CGFloat = 58 // floating glass dock height

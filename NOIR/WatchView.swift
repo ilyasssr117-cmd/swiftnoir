@@ -14,6 +14,11 @@ struct WatchView: View {
     @State private var failed = false
     @State private var resolveTask: Task<Void, Never>?
     @State private var startupBeganAt = Date()
+    /// Pull-down expansion 0...1 (YouTube style): the video grows
+    /// gradually with the finger; release past the threshold opens
+    /// landscape 16:9 fullscreen, otherwise it springs back.
+    @State private var expand: CGFloat = 0
+    @State private var fullscreenRequest = false
 
     @ObservedObject private var store = Store.shared
     @ObservedObject private var downloads = Downloads.shared
@@ -41,9 +46,10 @@ struct WatchView: View {
                                     .padding(.leading, 12)
                                     .padding(.top, 12)
                             }
-                            .aspectRatio(16 / 9, contentMode: .fit)
+                            .frame(height: surfaceHeight)
                             .background(Color.black)
                             .clipShape(Rectangle())
+                            .simultaneousGesture(pullGesture)
                         Text(video.title)
                             .font(N.scaled(16, weight: .semibold))
                             .tracking(-0.3)
@@ -88,13 +94,38 @@ struct WatchView: View {
         .onDisappear { resolveTask?.cancel() }
     }
 
+    private var surfaceHeight: CGFloat {
+        let w = UIScreen.main.bounds.width
+        let base = w * 9 / 16
+        let full = UIScreen.main.bounds.height * 0.72
+        return base + expand * max(0, full - base)
+    }
+
+    private var pullGesture: some Gesture {
+        DragGesture(minimumDistance: 24)
+            .onChanged { v in
+                guard v.translation.height > 0,
+                      abs(v.translation.height) > abs(v.translation.width)
+                else { return }
+                expand = min(1, v.translation.height / 320)
+            }
+            .onEnded { _ in
+                if expand > 0.35 {
+                    fullscreenRequest = true
+                }
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                    expand = 0
+                }
+            }
+    }
+
     // MARK: - Video surface (watch.dart `_surface`)
 
     @ViewBuilder
     private var surface: some View {
         if loading {
             ZStack {
-                VideoThumb(video: video, targetMaxPixel: 1024)
+                VideoThumb(video: video, targetMaxPixel: 1024, square: true)
                 Color.black.opacity(0.45)
                 Loading()
             }
@@ -119,7 +150,8 @@ struct WatchView: View {
                            if let next = rest.first {
                                replace(with: next)
                            }
-                       })
+                       },
+                       fullscreenRequest: $fullscreenRequest)
         }
     }
 

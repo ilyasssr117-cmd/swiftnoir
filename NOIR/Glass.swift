@@ -66,7 +66,7 @@ struct GlassSurface<Content: View>: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: borderRadius, style: .continuous)
-        let dark = N.dark
+        let dark = colorScheme == .dark
         content
             .background {
                 ZStack {

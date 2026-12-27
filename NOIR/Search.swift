@@ -560,6 +560,9 @@ enum SearchParser {
     /// still admits nothing.
     static func fuzzyToken(_ a: String, _ b: String) -> Bool {
         if a == b { return true }
+        // Digit sequences are identity, not typos: name15 != name16.
+        let da = a.filter { $0.isNumber }, db = b.filter { $0.isNumber }
+        if !da.isEmpty && !db.isEmpty && da != db { return false }
         let limit = min(a.count, b.count) >= 8 ? 2
             : (min(a.count, b.count) >= 4 ? 1 : 0)
         guard limit > 0, abs(a.count - b.count) <= limit else { return false }
@@ -947,6 +950,7 @@ enum SearchParser {
                     "fetish", "worship", "foot", "feet"]
                 eligible.removeAll { row in
                     guard row.1 > 0,
+                          !identitySignalMatch(row.2, query: q, intent: intent),
                           !blockMatch(row.2, query: q),
                           !distinctive.contains(where: { token in
                               evidenceFields(row.2).contains {
@@ -1057,9 +1061,10 @@ enum SearchParser {
               !surnameConflict(v, query: query, intent: resolved)
         else { return false }
         let identity = Set(tokens(v.channel) + tokens(v.tags))
-        let identityTerms = resolved == .mixed
-            ? q.filter { !conceptWords.contains($0) }
-            : Array(q.prefix(1))
+        // Channel/tags are identity fields: matching any query word
+        // there (even the concept word, e.g. channel "goddess" for
+        // "goddess grazi") is performer identity evidence.
+        let identityTerms = resolved == .mixed ? q : Array(q.prefix(1))
         return identityTerms.contains { tokenHit($0, in: identity) }
     }
 
@@ -2664,7 +2669,7 @@ final class SearchEngine: @unchecked Sendable {
                 }
                 if (firstPaintReached || hasStrong), !completion.items.isEmpty,
                    Date().timeIntervalSince(lastEmission) >= 0.25,
-                   let onPartial {
+                   onPartial != nil {
                     lastEmission = Date()
                     emitNewResults()
                 }
