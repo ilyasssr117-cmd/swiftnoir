@@ -16,6 +16,7 @@
 		E0FA9B3CECE2E1FC2EE0F2C6 /* Glass.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAF077CD814FEDA077A00B14 /* Glass.swift */; };
 		1F56384E56103744B111A533 /* HLS.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62DF7310E62F406D967FBA03 /* HLS.swift */; };
 		99E598DD29BDEB999D1F7D2D /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 154DF1741529B9DA40DB0A90 /* HomeView.swift */; };
+		AA11BB22CC33DD44EE55FF66 /* ScrollFeedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF77 /* ScrollFeedView.swift */; };
 		FD3FC408BDD5957EE6339A4C /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5327CC940377C8B11FD7256A /* LibraryView.swift */; };
 		805A6232D3EC900D44609D82 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74A5E9BA8482415525970AE5 /* Models.swift */; };
 		69A248A47783CBB521DB6D2A /* NOIRApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 330127133E1F3263BC736CE5 /* NOIRApp.swift */; };
@@ -46,6 +47,7 @@
 		DAF077CD814FEDA077A00B14 /* Glass.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Glass.swift; sourceTree = "<group>"; };
 		62DF7310E62F406D967FBA03 /* HLS.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HLS.swift; sourceTree = "<group>"; };
 		154DF1741529B9DA40DB0A90 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF77 /* ScrollFeedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrollFeedView.swift; sourceTree = "<group>"; };
 		5327CC940377C8B11FD7256A /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
 		74A5E9BA8482415525970AE5 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		330127133E1F3263BC736CE5 /* NOIRApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NOIRApp.swift; sourceTree = "<group>"; };
@@ -98,6 +100,7 @@
 				DAF077CD814FEDA077A00B14 /* Glass.swift */,
 				62DF7310E62F406D967FBA03 /* HLS.swift */,
 				154DF1741529B9DA40DB0A90 /* HomeView.swift */,
+				AA11BB22CC33DD44EE55FF77 /* ScrollFeedView.swift */,
 				5327CC940377C8B11FD7256A /* LibraryView.swift */,
 				74A5E9BA8482415525970AE5 /* Models.swift */,
 				330127133E1F3263BC736CE5 /* NOIRApp.swift */,
@@ -206,6 +209,7 @@
 				E0FA9B3CECE2E1FC2EE0F2C6 /* Glass.swift in Sources */,
 				1F56384E56103744B111A533 /* HLS.swift in Sources */,
 				99E598DD29BDEB999D1F7D2D /* HomeView.swift in Sources */,
+				AA11BB22CC33DD44EE55FF66 /* ScrollFeedView.swift in Sources */,
 				FD3FC408BDD5957EE6339A4C /* LibraryView.swift in Sources */,
 				805A6232D3EC900D44609D82 /* Models.swift in Sources */,
 				69A248A47783CBB521DB6D2A /* NOIRApp.swift in Sources */,

@@ -249,6 +249,7 @@ private struct MainTabView: View {
             TabView(selection: selectionBinding) {
                 tabStack(.home, title: "Home", icon: "house") { HomeView(dockMinimized: $minimized) }
                 tabStack(.search, title: "Search", icon: "magnifyingglass") { SearchView(dockMinimized: $minimized) }
+                tabStack(.scroll, title: "Scroll", icon: "play.rectangle.on.rectangle") { ScrollFeedView() }
                 tabStack(.library, title: "Library", icon: "square.stack.3d.up") { LibraryView(dockMinimized: $minimized) }
                 tabStack(.settings, title: "Settings", icon: "gearshape") { SettingsView(dockMinimized: $minimized) }
             }

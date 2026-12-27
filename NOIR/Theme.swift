@@ -61,14 +61,14 @@ enum N {
     static let faint = Color(hex: 0x8E8E93)
     static let glass = Color(UIColor { trait in
         trait.userInterfaceStyle == .dark
-            ? UIColor(red: 0x14/255, green: 0x14/255, blue: 0x18/255, alpha: 0.35)
-            : UIColor(red: 0xF7/255, green: 0xF7/255, blue: 0xF9/255, alpha: 0.60)
+            ? UIColor(red: 0x14/255, green: 0x14/255, blue: 0x18/255, alpha: 0.22)
+            : UIColor(red: 0xF7/255, green: 0xF7/255, blue: 0xF9/255, alpha: 0.32)
     })
 
     static let rCard: CGFloat = 16  // continuous artwork corner
     static let rField: CGFloat = 12
     /// Opaque tab-bar content height. The bar is not a floating dock.
-    static let dockBar: CGFloat = 58 // floating glass dock height
+    static let dockBar: CGFloat = 61 // floating glass dock height
 
     // Text styles Dynamic Type scaled. Dart respects the
     // system text scale fully, with no cap (main.dart), and every style

@@ -6,10 +6,11 @@ import SwiftUI
 // feed scrolls (iOS 26 style).
 
 enum NoirTab: Int, CaseIterable, Hashable {
-    case home, search, library, settings
+    case home, search, scroll, library, settings
 }
 
-let kDockPadding: CGFloat = 5
+let kDockPadding: CGFloat = 9
+let kDockPaddingV: CGFloat = 3.5
 let kDockMinimizedHeight: CGFloat = 48
 
 struct NoirDock: View {
@@ -35,6 +36,7 @@ struct NoirDock: View {
     private static let tabs: [Tab] = [
         Tab(tab: .home, icon: "house.fill", label: "Home"),
         Tab(tab: .search, icon: "magnifyingglass", label: "Search"),
+        Tab(tab: .scroll, icon: "play.rectangle.on.rectangle.fill", label: "Scroll"),
         Tab(tab: .library, icon: "square.stack.3d.up.fill", label: "Library"),
         Tab(tab: .settings, icon: "gearshape.fill", label: "Settings"),
     ]
@@ -45,13 +47,13 @@ struct NoirDock: View {
 
     var body: some View {
         let bottom = Layout.dockBottomGap
-        let width = min(UIScreen.main.bounds.width - 40, 380)
+        let width = UIScreen.main.bounds.width - 42
         let height = minimized ? kDockMinimizedHeight : N.dockBar
         let dur = reduceMotion ? 0 : Motion.normal
 
         VStack {
             Spacer()
-            LiquidGlassBar(borderRadius: Radii.dock) {
+            LiquidGlassBar(borderRadius: 999) {
                 GeometryReader { geo in
                     let innerW = geo.size.width - kDockPadding * 2
                     let w = innerW / CGFloat(Self.tabs.count)
@@ -63,22 +65,9 @@ struct NoirDock: View {
                     // whatever passes under it.
                     let lensCenter = left + w / 2
                     ZStack(alignment: .topLeading) {
-                        RoundedRectangle(cornerRadius: Radii.dock - kDockPadding,
-                                         style: .continuous)
-                            .fill(Color.white.opacity(dragging ? 0.16 : 0.10))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: Radii.dock - kDockPadding,
-                                                 style: .continuous)
-                                    .strokeBorder(
-                                        LinearGradient(
-                                            colors: [.white.opacity(0.55),
-                                                     .white.opacity(0.08)],
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing),
-                                        lineWidth: 0.8)
-                            }
-                            .padding(.horizontal, 2)
-                            .frame(width: w, height: geo.size.height - kDockPadding * 2)
+                        Capsule()
+                            .fill(Color.primary.opacity(dragging ? 0.12 : 0.07))
+                            .frame(width: w + 9, height: geo.size.height - kDockPaddingV * 2)
                             .scaleEffect(x: stretch,
                                          y: dragging ? 1.06 : 1,
                                          anchor: .center)
@@ -97,11 +86,12 @@ struct NoirDock: View {
                                              : (indicatorTab == t.tab ? 1 : 0),
                                          compact: minimized)
                                     .frame(width: w,
-                                           height: geo.size.height - kDockPadding * 2)
+                                           height: geo.size.height - kDockPaddingV * 2)
                             }
                         }
                     }
-                    .padding(kDockPadding)
+                    .padding(.horizontal, kDockPadding)
+                    .padding(.vertical, kDockPaddingV)
                     .contentShape(Rectangle())
                     .gesture(
                         DragGesture(minimumDistance: 0)
@@ -180,23 +170,24 @@ private struct DockItem: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 2) {
             Image(systemName: icon)
-                .font(.system(size: 21))
-                .foregroundColor(proximity > 0.5 ? N.red : N.faint)
+                .font(.system(size: 23, weight: .medium))
+                .frame(width: 32, height: 28)
+                .foregroundColor(proximity > 0.5 ? N.red : Color.primary)
                 .scaleEffect(1 + proximity * 0.22)
                 .animation(Motion.selectionSpring, value: proximity)
             if !compact {
-                Spacer().frame(height: 3)
+                Spacer().frame(height: 0)
                 // Label text scales with Dynamic Type like Dart's Text
                 // (no cap; the 58pt bar height is fixed in Dart too,
                 // so very large sizes clip the same way). The icon
                 // glyph above stays fixed, as Dart's Icon does.
                 Text(label)
-                    .font(N.scaled(10.5, weight: active ? .bold : .medium))
+                    .font(N.scaled(11, weight: .semibold))
                     .lineSpacing(N.lineSpacing(size: 10.5, height: 1.1))
                     .tracking(0.1)
-                    .foregroundColor(proximity > 0.5 ? N.red : N.faint)
+                    .foregroundColor(proximity > 0.5 ? N.red : Color.primary)
                     .scaleEffect(1 + proximity * 0.12)
                     .lineLimit(1)
                     .animation(Motion.selectionSpring, value: active)

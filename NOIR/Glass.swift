@@ -39,7 +39,7 @@ enum Glass {
     /// (their Dart blur difference is subtle under the tint).
     static func material(sigma: Double) -> Material {
         switch sigma {
-        case 20...: return .regularMaterial
+        case 20...: return .ultraThinMaterial
         case 16..<20: return .thinMaterial
         default: return .ultraThinMaterial
         }
@@ -78,7 +78,7 @@ struct GlassSurface<Content: View>: View {
                         // Diagonal light gradient, top-left to bottom-right.
                         shape.fill(LinearGradient(
                             stops: [
-                                .init(color: .white.opacity(dark ? 0.18 : 0.5), location: 0),
+                                .init(color: .white.opacity(dark ? 0.10 : 0.28), location: 0),
                                 .init(color: .white.opacity(0), location: 0.7),
                             ],
                             startPoint: .topLeading, endPoint: .bottomTrailing))

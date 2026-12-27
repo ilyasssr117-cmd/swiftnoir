@@ -9,6 +9,8 @@ struct SettingsView: View {
     @State private var picker: PickerKind?
     @State private var confirm: ConfirmKind?
     @State private var showDiagnostics = false
+    @State private var showScrollAccounts = false
+    @ObservedObject private var scrollModel = ScrollFeedModel.shared
 
     @ObservedObject private var store = Store.shared
     @Environment(\.colorScheme) private var colorScheme
@@ -133,6 +135,19 @@ struct SettingsView: View {
                             confirm = .favorites
                         }
                     }
+                    group("Scroll") {
+                        row(icon: "person.badge.plus",
+                            title: "Add X username",
+                            subtitle: scrollModel.accounts.isEmpty
+                                ? "No accounts yet"
+                                : scrollModel.accounts.map { "@\($0)" }
+                                    .joined(separator: ", "),
+                            onTap: { showScrollAccounts = true }) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(N.faint)
+                        }
+                    }
                     group("Diagnostics") {
                         row(icon: "waveform.path.ecg",
                             title: "Diagnostics",
@@ -164,6 +179,9 @@ struct SettingsView: View {
             }
         }
         .background(N.groupBg.ignoresSafeArea())
+        .sheet(isPresented: $showScrollAccounts) {
+            ScrollAccountsSheet(model: scrollModel)
+        }
         .task {
             guard tabActive else { return }
             cacheSize = await cacheSizeBytes()
