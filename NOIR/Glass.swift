@@ -113,6 +113,16 @@ struct GlassSurface<Content: View>: View {
     }
 }
 
+/// Floating glass bar (dock, detached toolbars).
+struct LiquidGlassBar<Content: View>: View {
+    var borderRadius: CGFloat = Radii.dock
+    var sigma: Double = 22
+    @ViewBuilder var content: Content
+    var body: some View {
+        GlassSurface(borderRadius: borderRadius, sigma: sigma) { content }
+    }
+}
+
 /// Dimming scrim behind text/controls over photos or video, so contrast
 /// holds whatever the frame contains. Gradient form fades to
 /// transparent; flat form dims evenly. Never intercepts touches.

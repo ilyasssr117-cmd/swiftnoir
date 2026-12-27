@@ -52,6 +52,10 @@ struct SearchView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         Color.clear.frame(height: 0).id("searchTop")
+                        PageTitle(text: "Search")
+                        field
+                            .padding(.horizontal, Layout.margin)
+                            .padding(.bottom, 14)
                         content(proxy: proxy)
                     }
                     .scrollOffsetMarker()

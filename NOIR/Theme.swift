@@ -62,7 +62,7 @@ enum N {
     static let rCard: CGFloat = 16  // continuous artwork corner
     static let rField: CGFloat = 12
     /// Opaque tab-bar content height. The bar is not a floating dock.
-    static let dockBar: CGFloat = 49
+    static let dockBar: CGFloat = 58 // floating glass dock height
 
     // Text styles Dynamic Type scaled. Dart respects the
     // system text scale fully, with no cap (main.dart), and every style
@@ -170,7 +170,8 @@ enum Layout {
     /// Bottom padding so the last row clears the opaque tab bar.
     /// The bar draws its own home-indicator inset; this adds the bar
     /// height plus that inset plus a 12pt gap.
-    static var dockInset: CGFloat { N.dockBar + safeBottom + 12 }
+    static var dockBottomGap: CGFloat { safeBottom > 14 ? safeBottom - 4 : 10 }
+    static var dockInset: CGFloat { N.dockBar + dockBottomGap + 24 }
 
     private static var keyWindow: UIWindow? {
         UIApplication.shared.connectedScenes
@@ -245,7 +246,7 @@ struct ToastHost: ViewModifier {
                 // double-count safeBottom. ignoresSafeArea below
                 // makes these values measure from the screen edge.
                 .padding(.bottom, center.aboveDock
-                    ? Layout.safeBottom + N.dockBar + 14
+                    ? Layout.dockBottomGap + N.dockBar + 14
                     : Layout.safeBottom + 18)
                 .ignoresSafeArea(.container, edges: .bottom)
                 .allowsHitTesting(false)

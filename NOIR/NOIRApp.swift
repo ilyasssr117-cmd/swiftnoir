@@ -258,7 +258,6 @@ private struct MainTabView: View {
             // Hidden under the keyboard and on pushed watch pages.
             if !keyboardUp && (paths[tab] ?? []).isEmpty {
                 NoirDock(selected: $tab, minimized: minimized) { select($0) }
-                    .padding(.bottom, 8)
                     .transition(.opacity)
             }
         }
@@ -302,7 +301,7 @@ private struct MainTabView: View {
             content()
                 .background(SwipeBackEnabler())
                 .navigationTitle(title)
-                .navigationBarTitleDisplayMode(.large)
+                .toolbar(.hidden, for: .navigationBar)
                 .navigationDestination(for: WatchRoute.self) { route in
                     WatchView(video: route.video, related: route.related)
                         .background(SwipeBackEnabler())

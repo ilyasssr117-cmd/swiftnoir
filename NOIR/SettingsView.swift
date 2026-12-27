@@ -23,6 +23,7 @@ struct SettingsView: View {
             ScrollView {
                 VStack(spacing: 0) {
                     Color.clear.frame(height: 0).id("settingsTop")
+                    PageTitle(text: "Settings")
                     group("Appearance") {
                         row(icon: "circle.lefthalf.filled",
                             title: "Appearance",

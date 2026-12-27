@@ -249,6 +249,22 @@ struct DurationBadge: View {
 }
 
 /// Section heading: red tick + 19pt bold, like Apple Music shelves.
+/// Page title inside the scroll content: scrolls away with the page,
+/// never pinned. Left-aligned large title, iOS style.
+struct PageTitle: View {
+    var text: String
+    var body: some View {
+        Text(text)
+            .font(.system(size: 34, weight: .bold))
+            .tracking(-0.5)
+            .foregroundColor(N.text)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Layout.margin)
+            .padding(.top, 8)
+            .padding(.bottom, 12)
+    }
+}
+
 struct SectionTitle: View {
     var text: String
     var top: CGFloat = 18
@@ -353,7 +369,7 @@ struct VideoGrid: View {
             / CGFloat(max(1, columns.count))
         let targetPixels = min(NOIRResourceBudget.current.thumbnailMaxPixel,
                                Int(cellWidth * UIScreen.main.scale))
-        LazyVGrid(columns: columns, spacing: 18) {
+        LazyVGrid(columns: columns, spacing: 24) {
             ForEach(Array(shown.enumerated()), id: \.element.id) { index, _ in
                 let video = shown[index]
                 VideoCard(video: video, related: related ?? shown,

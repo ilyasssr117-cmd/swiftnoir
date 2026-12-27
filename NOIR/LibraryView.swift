@@ -28,6 +28,7 @@ struct LibraryView: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     Color.clear.frame(height: 0).id("libraryTop")
+                    PageTitle(text: "Library")
                     NoirSegmented(value: tab, options: [
                         (0, "Favorites"), (1, "History"), (2, "Downloads"),
                     ]) { tab = $0 }

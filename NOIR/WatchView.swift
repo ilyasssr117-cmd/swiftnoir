@@ -35,6 +35,12 @@ struct WatchView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         Color.clear.frame(height: Layout.safeTop).id("watchTop")
+                        HStack {
+                            PageBackButton()
+                            Spacer()
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
                         surface
                             .aspectRatio(16 / 9, contentMode: .fit)
                             .background(Color.black)
@@ -71,13 +77,7 @@ struct WatchView: View {
         .background(N.bg.ignoresSafeArea())
         .ignoresSafeArea(edges: .top)
         .toolbar(.hidden, for: .navigationBar)
-        // No top bar, no centered logo (Android feel). One floating
-        // glass back button over the video, iOS 27 style.
-        .overlay(alignment: .topLeading) {
-            PageBackButton()
-                .padding(.leading, 16)
-                .padding(.top, Layout.safeTop + 8)
-        }
+
         .onAppear {
             // Deferred in Dart so addHistory's notify cannot land
             // during the push; onAppear is already after it.

@@ -37,6 +37,7 @@ struct HomeView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         Color.clear.frame(height: 0).id("homeTop")
+                        PageTitle(text: "Home")
                         chipsRow
                         continueWatching
                         if videos.isEmpty {
