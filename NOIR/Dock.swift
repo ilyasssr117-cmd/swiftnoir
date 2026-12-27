@@ -26,6 +26,7 @@ struct NoirDock: View {
     @State private var dragLeft: CGFloat?
     @State private var lastDragX: CGFloat?
     @State private var stretch: CGFloat = 1
+    @GestureState private var touching = false
 
     private struct Tab {
         let tab: NoirTab
@@ -47,7 +48,9 @@ struct NoirDock: View {
 
     var body: some View {
         let bottom = Layout.dockBottomGap
-        let width = UIScreen.main.bounds.width - 42
+        let full = min(UIScreen.main.bounds.width - 42, 520)
+        // Scrolling shrinks the capsule in both directions.
+        let width = minimized ? full * 0.84 : full
         let height = minimized ? kDockMinimizedHeight : N.dockBar
         let dur = reduceMotion ? 0 : Motion.normal
 
@@ -67,6 +70,14 @@ struct NoirDock: View {
                     ZStack(alignment: .topLeading) {
                         Capsule()
                             .fill(Color.primary.opacity(dragging ? 0.12 : 0.07))
+                            .overlay {
+                                // Lens edge. No second blur: never glass on glass.
+                                Capsule().strokeBorder(LinearGradient(
+                                    colors: [.white.opacity(dragging ? 0.55 : 0.22),
+                                             .white.opacity(0.04)],
+                                    startPoint: .top, endPoint: .bottom),
+                                    lineWidth: 0.8)
+                            }
                             .frame(width: w - 4, height: geo.size.height - kDockPaddingV * 2 - 6)
                             .scaleEffect(x: stretch,
                                          y: dragging ? 1.06 : 1,
@@ -74,7 +85,8 @@ struct NoirDock: View {
                             .offset(x: left, y: 0)
                             .animation(dragging || reduceMotion
                                        ? nil : Motion.curve(0.23), value: left)
-                            .animation(.spring(response: 0.32, dampingFraction: 0.62),
+                            .animation(reduceMotion ? nil
+                                       : .spring(response: 0.32, dampingFraction: 0.62),
                                        value: stretch)
                         HStack(spacing: 0) {
                             ForEach(Array(Self.tabs.enumerated()), id: \.offset) { i, t in
@@ -84,7 +96,8 @@ struct NoirDock: View {
                                          active: indicatorTab == t.tab,
                                          proximity: dragging ? prox
                                              : (indicatorTab == t.tab ? 1 : 0),
-                                         compact: minimized)
+                                         compact: minimized,
+                                         activate: { onSelect(t.tab) })
                                     .frame(width: w,
                                            height: geo.size.height - kDockPaddingV * 2)
                             }
@@ -95,6 +108,7 @@ struct NoirDock: View {
                     .contentShape(Rectangle())
                     .gesture(
                         DragGesture(minimumDistance: 0)
+                            .updating($touching) { _, state, _ in state = true }
                             .onChanged { value in
                                 // Local x within the padded bar content.
                                 let x = value.location.x - kDockPadding
@@ -105,7 +119,7 @@ struct NoirDock: View {
                                 }
                                 if let last = lastDragX {
                                     let speed = abs(x - last)
-                                    stretch = min(1.45, 1 + speed / 90)
+                                    stretch = reduceMotion ? 1 : min(1.45, 1 + speed / 90)
                                 }
                                 lastDragX = x
                                 dragging = true
@@ -121,9 +135,15 @@ struct NoirDock: View {
             }
             .frame(width: width, height: height)
             .scaleEffect(dragging && !reduceMotion ? 1.03 : 1)
-            .animation(.spring(response: 0.35, dampingFraction: 0.7),
+            .animation(reduceMotion ? nil
+                       : .spring(response: 0.35, dampingFraction: 0.7),
                        value: dragging)
-            .animation(Motion.curve(dur), value: height)
+            .animation(Motion.curve(dur), value: minimized)
+            .onChange(of: touching) { down in
+                // A cancelled gesture never calls onEnded.
+                guard !down else { return }
+                DispatchQueue.main.async { if dragging { resetDrag() } }
+            }
             .padding(.bottom, bottom)
         }
         .frame(maxWidth: .infinity)
@@ -136,13 +156,17 @@ struct NoirDock: View {
         .ignoresSafeArea(.container, edges: .bottom)
     }
 
-    private func endDrag(tap: Bool) {
-        let target = hovered
+    private func resetDrag() {
         dragging = false
         lastDragX = nil
         stretch = 1
         hovered = nil
         dragLeft = nil
+    }
+
+    private func endDrag(tap: Bool) {
+        let target = hovered
+        resetDrag()
         guard let target else { return }
         if tap {
             // Dart _Item.onTap: selection haptic + onSelect, even when
@@ -166,6 +190,7 @@ private struct DockItem: View {
     var active: Bool
     var proximity: CGFloat = 0
     var compact: Bool
+    var activate: () -> Void
     // Rebuild (rescale the label) when Dynamic Type changes.
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -174,7 +199,7 @@ private struct DockItem: View {
             Image(systemName: icon)
                 .font(.system(size: 19, weight: .medium))
                 .frame(width: 28, height: 24)
-                .foregroundColor(proximity > 0.5 ? N.red : Color.primary)
+                .foregroundColor(proximity > 0.5 ? N.redText : Color.primary)
                 .scaleEffect(1 + proximity * 0.06)
                 .animation(Motion.selectionSpring, value: proximity)
             if !compact {
@@ -184,10 +209,12 @@ private struct DockItem: View {
                 // so very large sizes clip the same way). The icon
                 // glyph above stays fixed, as Dart's Icon does.
                 Text(label)
-                    .font(N.scaled(11, weight: .semibold))
+                    // Tab labels stay capped, as in the system tab bar.
+                    .font(.system(size: min(N.scaledSize(11), 13), weight: .semibold))
+                    .minimumScaleFactor(0.8)
                     .lineSpacing(N.lineSpacing(size: 10.5, height: 1.1))
                     .tracking(0.1)
-                    .foregroundColor(proximity > 0.5 ? N.red : Color.primary)
+                    .foregroundColor(proximity > 0.5 ? N.redText : Color.primary)
                     .scaleEffect(1 + proximity * 0.12)
                     .lineLimit(1)
                     .animation(Motion.selectionSpring, value: active)
@@ -197,6 +224,7 @@ private struct DockItem: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { activate() }
     }
 }
 

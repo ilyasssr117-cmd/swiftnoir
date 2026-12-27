@@ -36,20 +36,22 @@ struct WatchView: View {
                 && !$0.thumb.trimmingCharacters(in: .whitespaces).isEmpty
         }
         VStack(spacing: 0) {
+            // Player is pinned above the scroll view.
+            Color.black.frame(height: Layout.safeTop)
+            surface
+                .overlay(alignment: .topLeading) {
+                    PageBackButton()
+                        .padding(.leading, 12)
+                        .padding(.top, 12)
+                }
+                .frame(height: surfaceHeight)
+                .background(Color.black)
+                .clipShape(Rectangle())
+                .simultaneousGesture(pullGesture)
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 0) {
-                        Color.clear.frame(height: Layout.safeTop).id("watchTop")
-                        surface
-                            .overlay(alignment: .topLeading) {
-                                PageBackButton()
-                                    .padding(.leading, 12)
-                                    .padding(.top, 12)
-                            }
-                            .frame(height: surfaceHeight)
-                            .background(Color.black)
-                            .clipShape(Rectangle())
-                            .simultaneousGesture(pullGesture)
+                        Color.clear.frame(height: 0).id("watchTop")
                         Text(video.title)
                             .font(N.scaled(16, weight: .semibold))
                             .tracking(-0.3)
@@ -113,7 +115,8 @@ struct WatchView: View {
                 if expand > 0.35 {
                     fullscreenRequest = true
                 }
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                withAnimation(UIAccessibility.isReduceMotionEnabled ? nil
+                              : .spring(response: 0.35, dampingFraction: 0.85)) {
                     expand = 0
                 }
             }
@@ -290,7 +293,7 @@ struct WatchView: View {
                 .minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 54)
+        .frame(minHeight: 54)
         .padding(.horizontal, 4)
         .background(N.fill)
         .overlay {
@@ -353,6 +356,7 @@ struct WatchView: View {
 private struct DownloadProgressCard: View {
     @ObservedObject var task: DownloadTask
     @Environment(\.colorScheme) private var colorScheme
+    @State private var confirmCancel = false
 
     var body: some View {
         let percent = Int(task.progress * 100)
@@ -407,7 +411,7 @@ private struct DownloadProgressCard: View {
             } else {
                 Glyph(icon: "trash", size: 19, color: N.red,
                       label: "Delete download") {
-                    Downloads.shared.cancel(task)
+                    confirmCancel = true
                 }
             }
         }
@@ -420,5 +424,10 @@ private struct DownloadProgressCard: View {
                 .strokeBorder(N.line, lineWidth: 0.5)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .confirmationDialog("Remove this download?", isPresented: $confirmCancel,
+                            titleVisibility: .visible) {
+            Button("Remove", role: .destructive) { Downloads.shared.cancel(task) }
+            Button("Keep", role: .cancel) {}
+        }
     }
 }

@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import Combine
 
 // Scroll tab: vertical X video feed. Accounts are managed at runtime
 // (add/remove in-app, persisted) — never baked into a build.
@@ -84,7 +85,7 @@ final class ScrollFeedModel: ObservableObject {
             status = ""
         } else {
             // Exhausted (or mirrors down): say so plainly.
-            status = "سالاو الفيديوهات الجداد من هاد الحسابات. زيد حسابات جداد من Settings، أو صبر حتى يتنشر جديد."
+            status = "No new videos from these accounts. Add more in Settings, or check back later."
         }
     }
 
@@ -183,35 +184,47 @@ struct ScrollFeedView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                TabView(selection: $current) {
-                    ForEach(model.items) { item in
-                        ScrollPage(item: item, active: current == item.id)
-                            .tag(item.id as String?)
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: .never))
-                .ignoresSafeArea()
+                feed
             }
-            Button {
+            RoundIconButton(icon: "person.2.badge.plus", label: "Accounts",
+                            size: 44, iconSize: 17) {
                 showAccounts = true
-            } label: {
-                Image(systemName: "person.2.badge.plus")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(width: 44, height: 44)
-                    .background(.ultraThinMaterial, in: Circle())
             }
             .padding(.top, Layout.safeTop + 10)
             .padding(.trailing, 16)
         }
         .task {
             // Every visit checks for newly published videos.
+            // Cached videos play at once; a return keeps the position.
+            selectFirstIfNeeded()
             await model.refresh()
-            current = model.items.first?.id
+            selectFirstIfNeeded()
         }
         .sheet(isPresented: $showAccounts) {
             ScrollAccountsSheet(model: model)
         }
+    }
+
+    private func selectFirstIfNeeded() {
+        if !model.items.contains(where: { $0.id == current }) {
+            current = model.items.first?.id
+        }
+    }
+
+    private var feed: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            LazyVStack(spacing: 0) {
+                ForEach(model.items) { item in
+                    ScrollPage(item: item, active: current == item.id)
+                        .containerRelativeFrame([.horizontal, .vertical])
+                        .id(item.id)
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollTargetBehavior(.paging)
+        .scrollPosition(id: $current)
+        .ignoresSafeArea()
     }
 }
 
@@ -219,6 +232,24 @@ private struct ScrollPage: View {
     var item: ScrollItem
     var active: Bool
     @State private var player: AVPlayer?
+    @State private var endObserver: NSObjectProtocol?
+    @State private var paused = false
+    @AppStorage("scroll.muted") private var muted = false
+    @State private var started = false
+    @State private var failed = false
+    @Environment(\.noirTabActive) private var tabActive
+
+    private var shouldPlay: Bool { active && tabActive && !paused }
+
+    private var status: AnyPublisher<AVPlayerItem.Status, Never> {
+        guard let current = player?.currentItem else {
+            return Combine.Empty<AVPlayerItem.Status, Never>()
+                .eraseToAnyPublisher()
+        }
+        return current.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .eraseToAnyPublisher()
+    }
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
@@ -226,40 +257,114 @@ private struct ScrollPage: View {
             if let player {
                 VideoPlayer(player: player)
                     .disabled(true)
+                    .accessibilityHidden(true)
             }
-            VStack(alignment: .leading, spacing: 6) {
-                Text("@\(item.author)")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(.white)
-                if !item.text.isEmpty {
-                    Text(item.text)
-                        .font(.system(size: 14))
-                        .foregroundColor(.white.opacity(0.85))
-                        .lineLimit(3)
+            if !started {
+                AsyncImage(url: item.thumb) { image in
+                    image.resizable().scaledToFit()
+                } placeholder: {
+                    Color.black
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityHidden(true)
+            }
+            // Tap anywhere to pause or resume.
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { togglePause() }
+                .accessibilityElement()
+                .accessibilityLabel(paused ? "Play video" : "Pause video")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { togglePause() }
+            if failed {
+                VStack(spacing: 12) {
+                    Text("Could not play this video")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                    NoirButton(label: "Try Again", onPressed: {
+                        release()
+                        prepare()
+                    })
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if paused {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 44))
+                    .foregroundColor(.white.opacity(0.85))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            HStack(alignment: .bottom, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("@\(item.author)")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                    if !item.text.isEmpty {
+                        Text(item.text)
+                            .font(.subheadline)
+                            .foregroundColor(.white.opacity(0.9))
+                            .lineLimit(3)
+                    }
+                }
+                .allowsHitTesting(false)
+                Spacer(minLength: 0)
+                RoundIconButton(icon: muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                                label: muted ? "Unmute" : "Mute",
+                                size: 44, iconSize: 18) {
+                    muted.toggle()
                 }
             }
             .padding(.horizontal, 16)
             .padding(.bottom, Layout.dockInset + 16)
             .shadow(color: .black.opacity(0.6), radius: 6)
         }
-        .onAppear {
-            if player == nil {
-                let p = AVPlayer(url: item.videoURL)
-                p.actionAtItemEnd = .none
-                NotificationCenter.default.addObserver(
-                    forName: .AVPlayerItemDidPlayToEndTime,
-                    object: p.currentItem, queue: .main) { _ in
-                        p.seek(to: .zero)
-                        p.play()
-                    }
-                player = p
+        .onAppear { prepare() }
+        .onDisappear { release() }
+        .onChange(of: active) { _ in
+            paused = false
+            sync(play: active && tabActive)
+        }
+        .onChange(of: muted) { player?.isMuted = $0 }
+        .onChange(of: tabActive) { now in sync(play: now && active && !paused) }
+        .onReceive(status) { value in
+            if value == .readyToPlay { started = true }
+            if value == .failed { failed = true }
+        }
+    }
+
+    private func sync(play: Bool) {
+        if play { player?.play() } else { player?.pause() }
+    }
+
+    private func togglePause() {
+        paused.toggle()
+        sync(play: shouldPlay)
+    }
+
+    private func prepare() {
+        guard player == nil else { sync(play: shouldPlay); return }
+        let p = AVPlayer(url: item.videoURL)
+        p.actionAtItemEnd = .none
+        p.isMuted = muted
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: p.currentItem, queue: .main) { [weak p] _ in
+                p?.seek(to: .zero)
+                p?.play()
             }
-            if active { player?.play() }
-        }
-        .onChange(of: active) { now in
-            if now { player?.play() } else { player?.pause() }
-        }
-        .onDisappear { player?.pause() }
+        player = p
+        if shouldPlay { p.play() }
+    }
+
+    /// Off-screen pages keep no decoder or buffer (matters on 4 GB phones).
+    private func release() {
+        player?.pause()
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = nil
+        player = nil
+        started = false
+        failed = false
     }
 }
 

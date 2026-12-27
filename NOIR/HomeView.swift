@@ -37,7 +37,6 @@ struct HomeView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         Color.clear.frame(height: 0).id("homeTop")
-                        PageTitle(text: "Home")
                         chipsRow
                         continueWatching
                         if videos.isEmpty {
@@ -75,7 +74,8 @@ struct HomeView: View {
                     await SearchEngine.shared.clearCache()
                     pageCache = [:]
                     donePages = []
-                    load(category)
+                    // Keep the grid on screen and the spinner up until done.
+                    await load(category, page: page, keepingVisible: true)?.value
                 }
             }
         }
@@ -118,8 +118,6 @@ struct HomeView: View {
                 ],
                 startPoint: .leading, endPoint: .trailing)
         }
-        // 52 container minus 4 vertical padding each side = 44 touch target.
-        .frame(height: 52)
     }
 
     @ViewBuilder
@@ -155,7 +153,9 @@ struct HomeView: View {
 
     // MARK: - Loading (home.dart `_load`)
 
-    private func load(_ cat: String, page targetPage: Int = 1) {
+    @discardableResult
+    private func load(_ cat: String, page targetPage: Int = 1,
+                      keepingVisible: Bool = false) -> Task<Void, Never>? {
         loadTask?.cancel()
         if cat != category {
             pageCache = [:]
@@ -168,12 +168,12 @@ struct HomeView: View {
             page = targetPage
             loading = false
             videos = hit
-            return
+            return nil
         }
         category = cat
         page = targetPage
         loading = true
-        videos = pageCache[targetPage] ?? []
+        if !keepingVisible { videos = pageCache[targetPage] ?? [] }
         let stream = SearchEngine.shared.stream(
             query: cat.lowercased(), channel: "home", page: targetPage,
             onSignal: { signal in
@@ -187,9 +187,10 @@ struct HomeView: View {
                     }
                 }
             })
-        loadTask = Task { @MainActor in
+        let task = Task { @MainActor in
             for await list in stream {
                 if Task.isCancelled { return }
+                if keepingVisible && list.isEmpty { continue }
                 videos = list
                 loading = false
                 rememberPage(list, number: targetPage)
@@ -199,6 +200,8 @@ struct HomeView: View {
                 loading = false
             }
         }
+        loadTask = task
+        return task
     }
 
     private func goPage(_ target: Int, proxy: ScrollViewProxy) {

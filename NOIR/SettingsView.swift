@@ -6,7 +6,6 @@ struct SettingsView: View {
     @Binding var dockMinimized: Bool
     @State private var scrollOffset: CGFloat = 0
     @State private var cacheSize: Int?
-    @State private var picker: PickerKind?
     @State private var confirm: ConfirmKind?
     @State private var showDiagnostics = false
     @State private var showScrollAccounts = false
@@ -16,8 +15,7 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.noirTabActive) private var tabActive
 
-    private enum PickerKind { case appearance, autoplay, quality, speed }
-    private enum ConfirmKind { case searches, history, favorites }
+    private enum ConfirmKind { case cache, searches, history, favorites }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -25,87 +23,66 @@ struct SettingsView: View {
             ScrollView {
                 VStack(spacing: 0) {
                     Color.clear.frame(height: 0).id("settingsTop")
-                    PageTitle(text: "Settings")
                     group("Appearance") {
-                        row(icon: "circle.lefthalf.filled",
-                            title: "Appearance",
-                            subtitle: "System, Dark or Light",
-                            value: cap(store.themeMode)) {
-                            picker = .appearance
-                        }
-                        .noirPicker(
-                            isPresented: pickerBinding(.appearance),
-                            title: "Appearance",
-                            options: [("system", "System"), ("dark", "Dark"),
-                                      ("light", "Light")],
-                            selected: store.themeMode) { store.setThemeMode($0) }
+                        menuRow(icon: "circle.lefthalf.filled",
+                                title: "Appearance",
+                                subtitle: "System, Dark or Light",
+                                options: [("system", "System"), ("dark", "Dark"),
+                                          ("light", "Light")],
+                                selection: Binding(get: { store.themeMode },
+                                                   set: { store.setThemeMode($0) }))
                     }
                     group("Playback") {
                         // One control for the two overlapping autoplay
                         // toggles: they were never independent choices.
-                        row(icon: "play.fill",
-                            title: "Autoplay",
-                            subtitle: "When a video opens",
-                            value: !store.autoplay ? "Off"
-                                : (store.autoplayNext ? "On + Next" : "On")) {
-                            picker = .autoplay
-                        }
-                        .noirPicker(
-                            isPresented: pickerBinding(.autoplay),
-                            title: "Autoplay",
-                            options: [("off", "Off"), ("on", "Play on open"),
-                                      ("next", "Play on open + next")],
-                            selected: !store.autoplay ? "off"
-                                : (store.autoplayNext ? "next" : "on")) { v in
-                            store.setAutoplay(v != "off")
-                            store.setAutoplayNext(v == "next")
-                        }
+                        menuRow(icon: "play.fill", title: "Autoplay",
+                                subtitle: "When a video opens",
+                                options: [("off", "Off"), ("on", "On open"),
+                                          ("next", "Open + next")],
+                                selection: Binding(
+                                    get: { !store.autoplay ? "off"
+                                        : (store.autoplayNext ? "next" : "on") },
+                                    set: { v in
+                                        store.setAutoplay(v != "off")
+                                        store.setAutoplayNext(v == "next")
+                                    }))
                         divider
-                        row(icon: "slider.horizontal.3",
-                            title: "Quality",
-                            subtitle: "Preferred stream quality",
-                            value: cap(store.quality)) {
-                            picker = .quality
-                        }
-                        .noirPicker(
-                            isPresented: pickerBinding(.quality),
-                            title: "Quality",
-                            options: [("auto", "Auto"), ("high", "High"),
-                                      ("low", "Low")],
-                            selected: store.quality) { store.setQuality($0) }
+                        menuRow(icon: "slider.horizontal.3", title: "Quality",
+                                subtitle: "Preferred stream quality",
+                                options: [("auto", "Auto"), ("high", "High"),
+                                          ("low", "Low")],
+                                selection: Binding(get: { store.quality },
+                                                   set: { store.setQuality($0) }))
                         divider
-                        row(icon: "speedometer",
-                            title: "Speed",
-                            subtitle: "Default playback speed",
-                            value: speedLabel(store.speed)) {
-                            picker = .speed
-                        }
-                        .noirPicker(
-                            isPresented: pickerBinding(.speed), title: "Speed",
-                            options: [(0.5, "0.5x"), (0.75, "0.75x"), (1.0, "1x"),
-                                      (1.25, "1.25x"), (1.5, "1.5x"), (2.0, "2x")],
-                            selected: store.speed) { store.setSpeed($0) }
+                        menuRow(icon: "speedometer", title: "Speed",
+                                subtitle: "Default playback speed",
+                                options: [(0.5, "0.5x"), (0.75, "0.75x"), (1.0, "1x"),
+                                          (1.25, "1.25x"), (1.5, "1.5x"), (2.0, "2x")],
+                                selection: Binding(get: { store.speed },
+                                                   set: { store.setSpeed($0) }))
                         divider
-                        row(icon: "waveform",
-                            title: "Haptics",
-                            subtitle: "Vibrate on taps",
-                            onTap: { store.setHaptics(!store.haptics) }) {
-                            Toggle("", isOn: Binding(
-                                get: { store.haptics },
-                                set: { v in
-                                    store.setHaptics(v)
-                                    if v { Haptics.play(.medium) }
-                                }))
-                                .labelsHidden()
-                                .tint(N.red)
+                        Toggle(isOn: Binding(
+                            get: { store.haptics },
+                            set: { v in
+                                store.setHaptics(v)
+                                if v { Haptics.play(.medium) }
+                            })) {
+                            HStack(spacing: 12) {
+                                tile("waveform", destructive: false)
+                                titles("Haptics", "Vibrate on taps")
+                            }
                         }
+                        .tint(N.red)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: 52)
                     }
                     group("Storage & Data") {
                         row(icon: "trash",
                             title: "Clear Cache",
                             subtitle: "Images and saved lists",
                             destructive: true,
-                            onTap: clearCache) {
+                            onTap: { confirm = .cache }) {
                             Text(cacheSize.map(formatCacheSize) ?? "")
                                 .font(N.scaled(15))
                                 .foregroundColor(N.sub)
@@ -199,6 +176,7 @@ struct SettingsView: View {
             titleVisibility: .visible) {
             Button("Clear", role: .destructive) {
                 switch confirm {
+                case .cache: clearCache()
                 case .searches: store.clearSearches()
                 case .history: store.clearHistory()
                 case .favorites: store.clearFavorites()
@@ -212,16 +190,12 @@ struct SettingsView: View {
 
     private var confirmTitle: String {
         switch confirm {
+        case .cache: return "Clear cached images and lists?"
         case .searches: return "Clear search history?"
-        case .history: return "Clear watch history?"
+        case .history: return "Clear watch history and resume positions?"
         case .favorites: return "Clear favorites?"
         case nil: return ""
         }
-    }
-
-    private func pickerBinding(_ kind: PickerKind) -> Binding<Bool> {
-        Binding(get: { picker == kind },
-                set: { if !$0 && picker == kind { picker = nil } })
     }
 
     private func clearCache() {
@@ -231,15 +205,6 @@ struct SettingsView: View {
             cacheSize = await cacheSizeBytes()
             toast("Cache cleared", aboveDock: true)
         }
-    }
-
-    private func cap(_ s: String) -> String {
-        s.isEmpty ? s : s.prefix(1).uppercased() + s.dropFirst()
-    }
-
-    /// Dart `'${store.speed}x'`: 1.0 → "1.0x", 1.25 → "1.25x".
-    private func speedLabel(_ speed: Double) -> String {
-        "\(speed)x"
     }
 
     // MARK: - Group / row (settings.dart `_Group` / `_Row`)
@@ -293,29 +258,12 @@ struct SettingsView: View {
         @ViewBuilder trailing: () -> Trailing
     ) -> some View {
         Pressable(pressedScale: 1, haptic: .selection,
-                  semanticLabel: title, onTap: onTap) {
+                  semanticLabel: [title, value, subtitle]
+                      .compactMap { $0 }.joined(separator: ", "),
+                  onTap: onTap) {
             HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(destructive ? N.red : .white)
-                    .frame(width: 29, height: 29)
-                    .background(destructive ? N.red.opacity(0.14) : Color.gray.opacity(0.55))
-                    .clipShape(RoundedRectangle(cornerRadius: 8,
-                                                style: .continuous))
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(title)
-                        .font(N.label)
-                        .lineSpacing(N.labelLineSpacing)
-                        .foregroundColor(N.text)
-                    if let subtitle {
-                        Text(subtitle)
-                            .font(N.caption)
-                            .lineSpacing(N.captionLineSpacing)
-                            .foregroundColor(N.sub)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                }
+                tile(icon, destructive: destructive)
+                titles(title, subtitle)
                 Spacer(minLength: 0)
                 if let value {
                     Text(value)
@@ -327,8 +275,67 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
+            .frame(minHeight: 52)
             .contentShape(Rectangle())
         }
     }
-}
 
+    private func tile(_ icon: String, destructive: Bool) -> some View {
+        Image(systemName: icon)
+            .font(.system(size: 15, weight: .medium))
+            .foregroundColor(destructive ? N.red : .white)
+            .frame(width: 29, height: 29)
+            .background(destructive ? N.red.opacity(0.14) : Color(.systemGray))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .accessibilityHidden(true)
+    }
+
+    private func titles(_ title: String, _ subtitle: String?) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title)
+                .font(N.label)
+                .lineSpacing(N.labelLineSpacing)
+                .foregroundColor(N.text)
+            if let subtitle {
+                Text(subtitle)
+                    .font(N.caption)
+                    .lineSpacing(N.captionLineSpacing)
+                    .foregroundColor(N.sub)
+                    .lineLimit(2)
+            }
+        }
+    }
+
+    /// Row that opens a native pull-down menu with a system checkmark.
+    private func menuRow<T: Hashable>(
+        icon: String, title: String, subtitle: String,
+        options: [(T, String)], selection: Binding<T>
+    ) -> some View {
+        let current = options.first { $0.0 == selection.wrappedValue }?.1 ?? ""
+        return Menu {
+            Picker(title, selection: selection) {
+                ForEach(options.indices, id: \.self) { i in
+                    Text(options[i].1).tag(options[i].0)
+                }
+            }
+        } label: {
+            HStack(spacing: 12) {
+                tile(icon, destructive: false)
+                titles(title, subtitle)
+                Spacer(minLength: 0)
+                Text(current)
+                    .font(N.scaled(15))
+                    .foregroundColor(N.sub)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(N.faint)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .frame(minHeight: 52)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title)
+        .accessibilityValue(current)
+    }
+}

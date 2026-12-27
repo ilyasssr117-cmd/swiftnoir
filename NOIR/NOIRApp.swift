@@ -198,6 +198,16 @@ private struct AgeGateView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        // Scrolls at large text sizes so the button stays reachable.
+        GeometryReader { geo in
+            ScrollView {
+                gate.frame(minHeight: geo.size.height)
+            }
+        }
+        .background(N.bg.ignoresSafeArea())
+    }
+
+    private var gate: some View {
         VStack(spacing: 0) {
             NoirMark(size: 84)
             Spacer().frame(height: 20)
@@ -229,14 +239,12 @@ private struct AgeGateView: View {
         }
         .padding(.horizontal, Layout.margin + 8)
         .frame(maxWidth: 360)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(N.bg.ignoresSafeArea())
+        .frame(maxWidth: .infinity)
     }
 }
 
-/// Four tabs on the system TabView: on iOS 26/27 the tab bar is the
-/// floating Liquid Glass control layer and minimizes on scroll;
-/// older iOS gets the classic system bar. Reselect pops to root or
+/// Five tabs on a TabView whose system bar is hidden; NoirDock is the
+/// floating hand-made glass control layer on every iOS version. Reselect pops to root or
 /// scrolls to top; noirTabActive gates prefetch to the visible tab.
 private struct MainTabView: View {
     @State private var tab: NoirTab = .home
@@ -302,7 +310,8 @@ private struct MainTabView: View {
             content()
                 .background(SwipeBackEnabler())
                 .navigationTitle(title)
-                .toolbar(.hidden, for: .navigationBar)
+                .navigationBarTitleDisplayMode(.large)
+                .toolbar(t == .scroll ? .hidden : .visible, for: .navigationBar)
                 .navigationDestination(for: WatchRoute.self) { route in
                     WatchView(video: route.video, related: route.related)
                         .background(SwipeBackEnabler())
