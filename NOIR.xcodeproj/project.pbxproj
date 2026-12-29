@@ -136,7 +136,6 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 486AEA505A17A1249389F938 /* Build configuration list for PBXNativeTarget "NOIR" */;
 			buildPhases = (
-				D1A600000000000000000001 /* Diagnostics */,
 				4BE3BF6C9528F7C4F292F67A /* Sources */,
 				E7A61CFEA03B2D2A3A0D27C7 /* Frameworks */,
 				CCD626E08A8A3DCF380CCDC9 /* Resources */,
@@ -193,24 +192,6 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
-
-/* Begin PBXShellScriptBuildPhase section */
-		D1A600000000000000000001 /* Diagnostics */ = {
-			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			inputPaths = (
-			);
-			name = Diagnostics;
-			outputPaths = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-			shellPath = /bin/sh;
-			shellScript = "SDK=\"$(xcrun --sdk iphoneos --show-sdk-path)\"; xcrun swiftc -typecheck -sdk \"$SDK\" -target arm64-apple-ios17.0 NOIR/*.swift 2>&1 | grep -E \"error:\" | head -40 | while IFS= read -r line; do echo \"::error::COMPILE $line\"; done; echo \"::error::COMPILE_DONE\"; exit 0\n";
-		};
-/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		4BE3BF6C9528F7C4F292F67A /* Sources */ = {
