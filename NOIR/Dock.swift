@@ -75,23 +75,6 @@ struct NoirDock: View {
                         .frame(width: lensW, height: itemH)
                         .offset(x: lensLeft)
 
-                    // Drawn twice: plain outside the lens, tinted inside.
-                    func row(_ color: Color) -> some View {
-                        HStack(spacing: 0) {
-                            ForEach(Array(Self.tabs.enumerated()), id: \.offset) { i, t in
-                                let center = CGFloat(i) * w + w / 2
-                                let prox = max(0, 1 - abs(center - lensCenter) / w)
-                                DockItem(icon: t.icon, label: t.label,
-                                         color: color,
-                                         active: indicatorTab == t.tab,
-                                         proximity: dragging ? prox
-                                             : (indicatorTab == t.tab ? 1 : 0),
-                                         compact: minimized)
-                                    .frame(width: w, height: itemH)
-                                    .accessibilityAction { onSelect(t.tab) }
-                            }
-                        }
-                    }
 
                     ZStack(alignment: .topLeading) {
                         // Calm grey pill, BEHIND the icons.
@@ -111,7 +94,7 @@ struct NoirDock: View {
                         .offset(x: lensLeft)
                         .allowsHitTesting(false)
 
-                        row(Color.primary)
+                        row(Color.primary, w: w, itemH: itemH, lensCenter: lensCenter)
                             .mask {
                                 // Everything except the lens.
                                 ZStack(alignment: .topLeading) {
@@ -121,7 +104,7 @@ struct NoirDock: View {
                                 .compositingGroup()
                             }
 
-                        row(N.red)
+                        row(N.red, w: w, itemH: itemH, lensCenter: lensCenter)
                             .mask(alignment: .topLeading) { lensShape }
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
@@ -182,6 +165,25 @@ struct NoirDock: View {
         // high. Content/scroll insets (Layout.dockInset) are computed
         // from the same gap and are unchanged.
         .ignoresSafeArea(.container, edges: .bottom)
+    }
+
+    // Drawn twice: plain outside the lens, tinted inside.
+    private func row(_ color: Color, w: CGFloat, itemH: CGFloat,
+                     lensCenter: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            ForEach(Array(Self.tabs.enumerated()), id: \.offset) { i, t in
+                let center = CGFloat(i) * w + w / 2
+                let prox = max(0, 1 - abs(center - lensCenter) / w)
+                DockItem(icon: t.icon, label: t.label,
+                         color: color,
+                         active: indicatorTab == t.tab,
+                         proximity: dragging ? prox
+                             : (indicatorTab == t.tab ? 1 : 0),
+                         compact: minimized)
+                    .frame(width: w, height: itemH)
+                    .accessibilityAction { onSelect(t.tab) }
+            }
+        }
     }
 
     private func endDrag(tap: Bool) {
