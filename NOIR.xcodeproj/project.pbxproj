@@ -208,7 +208,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "xcrun swiftc -sdk \"$(xcrun --sdk iphoneos --show-sdk-path)\" -target arm64-apple-ios17.0 -typecheck NOIR/*.swift 2>&1 | grep -E \"error:\" | head -40 | while IFS= read -r line; do echo \"::error::$line\"; done; echo \"::error::TYPECHECK_DONE\"; exit 0\n";
+			shellScript = "SDK=\"$(xcrun --sdk iphoneos --show-sdk-path)\"; xcrun swiftc -sdk \"$SDK\" -target arm64-apple-ios17.0 -O -emit-object -o /tmp/noir.o NOIR/*.swift 2>&1 | grep -E \"error:\" | head -40 | while IFS= read -r line; do echo \"::error::COMPILE $line\"; done; echo \"::error::COMPILE_DONE\"; xcrun actool NOIR/Assets.xcassets --compile /tmp/actool-out --platform iphoneos --minimum-deployment-target 17.0 --app-icon AppIcon --output-partial-info-plist /tmp/actool.plist 2>&1 | head -20 | while IFS= read -r line; do echo \"::error::ACTOOL $line\"; done; echo \"::error::ACTOOL_DONE\"; ls NOIR/Assets.xcassets/AppIcon.appiconset | while IFS= read -r line; do echo \"::error::ICONFILE $line\"; done; exit 0\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
