@@ -152,8 +152,7 @@ struct ProgressBar: View {
     private func content(now: Date) -> some View {
         let display = displayPos(now: now)
         let remaining = known ? duration - display : 0
-        let labelSize = min(N.scaledSize(CGFloat(labelFontSize)), CGFloat(labelFontSize) * 1.4)
-        let labelStyle = Font.system(size: labelSize, weight: .medium).monospacedDigit()
+        let labelStyle = Font.system(size: labelFontSize, weight: .medium).monospacedDigit()
         VStack(spacing: 0) {
             GeometryReader { geo in
                 let width = geo.size.width

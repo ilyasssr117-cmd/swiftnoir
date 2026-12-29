@@ -59,8 +59,6 @@ enum N {
     static let text = dyn(0xFFFFFF, 0x000000)
     static let sub = dyn(0x98989F, 0x6C6C70)
     static let faint = dyn(0x8E8E93, 0x6C6C70)
-    /// Red for small text: darker in light mode to reach 4.5:1 on white.
-    static let redText = dyn(0xFF1E3C, 0xD90429)
     static let glass = Color(UIColor { trait in
         trait.userInterfaceStyle == .dark
             ? UIColor(red: 0x14/255, green: 0x14/255, blue: 0x18/255, alpha: 0.22)
@@ -213,7 +211,6 @@ final class ToastCenter: ObservableObject {
 
     func show(_ message: String, aboveDock: Bool = false) {
         dismissWork?.cancel()
-        UIAccessibility.post(notification: .announcement, argument: message)
         self.aboveDock = aboveDock
         withAnimation(.easeOut(duration: 0.22)) { self.message = message }
         let work = DispatchWorkItem { [weak self] in
@@ -240,7 +237,7 @@ struct ToastHost: ViewModifier {
     func body(content: Content) -> some View {
         content.overlay(alignment: .bottom) {
             if let message = center.message {
-                GlassSurface(borderRadius: 22) {
+                GlassSurface(borderRadius: 22, sigma: 20) {
                     Text(message)
                         .font(N.scaled(15, weight: .medium))
                         .foregroundColor(N.text)

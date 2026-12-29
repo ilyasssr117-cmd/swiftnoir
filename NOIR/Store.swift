@@ -146,18 +146,6 @@ final class Store: ObservableObject {
         save()
     }
 
-    /// Undo of a per-item removal: put the video back where it was.
-    func restore(_ v: VideoItem, at index: Int, favorite: Bool) {
-        if favorite {
-            guard favKeys.insert(v.key).inserted else { return }
-            favorites.insert(v, at: min(index, favorites.count))
-        } else {
-            guard !history.contains(where: { $0.key == v.key }) else { return }
-            history.insert(v, at: min(index, history.count))
-        }
-        save()
-    }
-
     func clearFavorites() {
         favorites = []
         favKeys = []

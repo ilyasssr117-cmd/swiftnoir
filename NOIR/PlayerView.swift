@@ -1132,7 +1132,7 @@ private struct PlayerSurfaceView: View {
             ForEach(Array(model.qualities.enumerated()), id: \.offset) { entry in
                 let q = entry.element
                 Button(q.index == model.currentIndex
-                       ? "\(q.candidate.label) (current)" : q.candidate.label) {
+                       ? "✓ \(q.candidate.label)" : q.candidate.label) {
                     model.switchQuality(q.index)
                 }
             }
@@ -1140,7 +1140,7 @@ private struct PlayerSurfaceView: View {
         }
         .confirmationDialog("Playback speed", isPresented: $showSpeed, titleVisibility: .visible) {
             ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { x in
-                Button(model.currentSpeed == x ? "\(x)x (current)" : "\(x)x") {
+                Button(model.currentSpeed == x ? "✓ \(x)x" : "\(x)x") {
                     model.setSpeed(x, store: true)
                 }
             }
@@ -1177,14 +1177,14 @@ private struct PlayerSurfaceView: View {
                 .font(.system(size: 34))
                 .foregroundColor(N.sub)
             Text("Could not play")
-                .font(.headline)
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundColor(N.text)
             Pressable(semanticLabel: "Retry", onTap: { model.retry() }) {
                 Text("Retry")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 22)
-                    .frame(minHeight: 44)
+                    .padding(.vertical, 10)
                     .background(N.redDark)
                     .clipShape(Capsule())
             }
@@ -1283,12 +1283,9 @@ private struct PlayerSurfaceView: View {
     }
 
     private func scheduleHide() {
+        // VoiceOver users need the controls to stay reachable.
+        guard !UIAccessibility.isVoiceOverRunning else { return }
         hideTask?.cancel()
-        // VoiceOver users cannot bring hidden controls back.
-        if UIAccessibility.isVoiceOverRunning {
-            controls = true
-            return
-        }
         hideTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             if !Task.isCancelled && model.isPlaying {
@@ -1313,7 +1310,6 @@ private struct PlayerSurfaceView: View {
     }
 
     private func skip(forward: Bool) {
-        Haptics.play(.light)
         model.doubleTapSeek(forward: forward, accumulator: accumulator)
         skipTotal = accumulateSkip(current: skipTotal,
                                    currentForward: flashForward, forward: forward)

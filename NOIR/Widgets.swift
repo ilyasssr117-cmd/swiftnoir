@@ -98,7 +98,9 @@ struct VideoThumb: View {
         // poster is clipped to it whatever its own aspect ratio is.
         Color.clear
             .overlay {
-                N.fill
+                LinearGradient(
+                    colors: [N.fill, N.surface2],
+                    startPoint: .topLeading, endPoint: .bottomTrailing)
             }
             .overlay {
                 if let image {
@@ -117,7 +119,6 @@ struct VideoThumb: View {
             }
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: square ? 0 : N.rCard, style: .continuous))
-            .accessibilityHidden(true)
         .task(id: "\(video.thumb)|\(targetMaxPixel)|\(tabActive)") {
             guard tabActive else { return }
             // Same-frame paint when the decoded poster is already in
@@ -257,7 +258,6 @@ struct PageTitle: View {
     var body: some View {
         Text(text)
             .font(.largeTitle.bold())
-            .accessibilityAddTraits(.isHeader)
             .tracking(-0.5)
             .foregroundColor(N.text)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -277,7 +277,6 @@ struct SectionTitle: View {
         HStack(spacing: 8) {
             Text(text)
                 .font(N.head)
-                .accessibilityAddTraits(.isHeader)
                 .lineSpacing(N.headLineSpacing)
                 .tracking(-0.3)
                 .foregroundColor(N.text)
@@ -347,8 +346,6 @@ struct VideoCard: View {
             }
         }
         .buttonStyle(TapStyle(pressedOpacity: 0.7))
-        .accessibilityLabel("\(video.title), \(video.durationText)")
-        .accessibilityValue(progress > 0 ? "\(Int(progress * 100)) percent watched" : "")
     }
 }
 
@@ -470,7 +467,6 @@ struct Empty: View {
             Image(systemName: icon)
                 .font(.system(size: inDock ? 44 : 28))
                 .foregroundColor(N.faint)
-                .accessibilityHidden(true)
             Spacer().frame(height: inDock ? 14 : 6)
             Text(title)
                 .font(N.scaled(inDock ? 20 : 16, weight: .bold))
@@ -550,7 +546,9 @@ struct SkeletonGrid: View {
 
     private var placeholderGradient: LinearGradient {
         LinearGradient(
-            colors: [N.fill, N.fill.opacity(shimmer ? 1 : 0.6), N.fill],
+            colors: [N.fill,
+                     N.surface2.opacity(shimmer ? 1 : 0.72),
+                     N.fill],
             startPoint: shimmer ? .topLeading : .bottomTrailing,
             endPoint: shimmer ? .bottomTrailing : .topLeading)
     }
@@ -583,8 +581,7 @@ struct PageBar: View {
                                    page < maxPage ? page + 1 : page,
                                    maxPage])).sorted()
             HStack(spacing: 0) {
-                button("‹", target: page - 1, enabled: page > 1,
-                       spoken: "Previous page")
+                button("‹", target: page - 1, enabled: page > 1)
                 ForEach(Array(pages.enumerated()), id: \.offset) { i, p in
                     if i > 0 && p > pages[i - 1] + 1 {
                         Text("…")
@@ -593,8 +590,7 @@ struct PageBar: View {
                     }
                     button("\(p)", target: p, selected: p == page)
                 }
-                button("›", target: page + 1, enabled: page < maxPage,
-                       spoken: "Next page")
+                button("›", target: page + 1, enabled: page < maxPage)
             }
             .frame(maxWidth: .infinity)
             // Bottom padding is the full dock clearance so the pager
@@ -606,8 +602,7 @@ struct PageBar: View {
     }
 
     private func button(_ label: String, target: Int,
-                        selected: Bool = false, enabled: Bool = true,
-                        spoken: String? = nil) -> some View {
+                        selected: Bool = false, enabled: Bool = true) -> some View {
         Button {
             if enabled { onPage(target) }
         } label: {
@@ -626,8 +621,6 @@ struct PageBar: View {
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
-        .accessibilityLabel(spoken ?? "Page \(label)")
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

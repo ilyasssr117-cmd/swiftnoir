@@ -5,7 +5,7 @@ engine, no external dependencies (Foundation / SwiftUI / UIKit /
 AVKit / WebKit / Photos only).
 
 - Bundle id: `com.noir.app`
-- Deployment target: iOS 17.0
+- Deployment target: iOS 16.1
 - Design values: see `DESIGN_TOKENS.md` (extracted from the Flutter code)
 
 ## Build

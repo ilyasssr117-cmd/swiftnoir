@@ -89,7 +89,7 @@ struct NoirButton: View {
     var body: some View {
         let primary = style == .primary
         let tertiary = style == .tertiary
-        let fg: Color = primary ? .white : (tertiary ? N.redText : N.text)
+        let fg: Color = primary ? .white : (tertiary ? N.red : N.text)
         let bg: Color = primary ? N.redDark : (tertiary ? .clear : N.fill)
         let border: Color = primary || tertiary ? .clear : N.line
         // Dart scales min-height by text scale clamped to 1...1.3.
@@ -140,19 +140,17 @@ struct NoirChip: View {
 
     var body: some View {
         Pressable(pressedScale: 0.93, haptic: .selection,
-                  semanticLabel: label,
+                  semanticLabel: selected ? "\(label), selected" : label,
                   onTap: onPressed) {
             Text(label)
                 .font(N.scaled(13.5, weight: selected ? .bold : .medium))
                 .foregroundColor(selected ? N.bg : N.text)
                 .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .frame(minHeight: 44)
+                .frame(maxHeight: .infinity)
                 .background(selected ? N.text : N.fill)
                 .clipShape(Capsule())
                 .animation(Motion.normalAnim, value: selected)
         }
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -178,12 +176,11 @@ struct RoundIconButton: View {
         let opaque = !Glass.enabled || reduceTransparency || contrast == .increased
         Pressable(pressedScale: 0.88, semanticLabel: label, onTap: onTap) {
             ZStack {
-                if blur {
-                    // Color.opacity multiplies, so "opaque" needs its own base.
-                    if opaque { Circle().fill(Color.black) }
-                    else { Circle().fill(Glass.material) }
+                if blur && !opaque {
+                    Circle().fill(Glass.material(sigma: 14))
                 }
-                Circle().fill(background)
+                Circle()
+                    .fill((!blur || opaque) ? background.opacity(1) : background)
                 Circle().strokeBorder(border, lineWidth: 0.5)
                 Image(systemName: icon)
                     .font(.system(size: iconSize))

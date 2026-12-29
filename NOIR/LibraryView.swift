@@ -8,14 +8,6 @@ struct LibraryView: View {
     @State private var deleting: Set<String> = []
     @State private var confirmDelete: VideoItem?
     @State private var scrollOffset: CGFloat = 0
-    @State private var undo: Removed?
-
-    private struct Removed: Equatable {
-        let id = UUID()
-        var video: VideoItem
-        var index: Int
-        var favorite: Bool
-    }
 
     @ObservedObject private var store = Store.shared
     @ObservedObject private var downloads = Downloads.shared
@@ -36,6 +28,7 @@ struct LibraryView: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     Color.clear.frame(height: 0).id("libraryTop")
+                    PageTitle(text: "Library")
                     NoirSegmented(value: tab, options: [
                         (0, "Favorites"), (1, "History"), (2, "Downloads"),
                     ]) { tab = $0 }
@@ -77,12 +70,6 @@ struct LibraryView: View {
             }
         }
         .background(N.bg.ignoresSafeArea())
-        .overlay(alignment: .bottom) { undoBar }
-        .task(id: undo?.id) {
-            guard undo != nil, !UIAccessibility.isVoiceOverRunning else { return }
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
-            if !Task.isCancelled { undo = nil }
-        }
         .alert("Delete Download?",
                isPresented: Binding(get: { confirmDelete != nil },
                                     set: { if !$0 { confirmDelete = nil } }),
@@ -103,71 +90,36 @@ struct LibraryView: View {
 
     // MARK: - Favorite / history row
 
-    private func remove(_ video: VideoItem) {
-        let favorite = tab == 0
-        let list = favorite ? store.favorites : store.history
-        guard let index = list.firstIndex(where: { $0.key == video.key }) else { return }
-        if favorite { store.removeFavorite(video) }
-        else { store.removeHistory(video) }
-        Haptics.play(.light)
-        undo = Removed(video: video, index: index, favorite: favorite)
-        UIAccessibility.post(notification: .announcement,
-                             argument: "Removed. Undo available.")
-    }
-
-    @ViewBuilder
-    private var undoBar: some View {
-        if let item = undo {
-            GlassSurface(borderRadius: 999) {
-                HStack {
-                    Text("Removed")
-                        .font(N.body)
-                        .foregroundColor(N.text)
-                    Spacer()
-                    NoirButton(label: "Undo", style: .tertiary, onPressed: {
-                        store.restore(item.video, at: item.index,
-                                      favorite: item.favorite)
-                        undo = nil
-                    })
-                }
-                .padding(.leading, 18)
-                .padding(.trailing, 6)
-            }
-            .padding(.horizontal, 24)
-            .padding(.bottom, Layout.dockBottomGap + N.dockBar + 12)
-            .ignoresSafeArea(.container, edges: .bottom)
-        }
-    }
-
     private func libraryRow(_ video: VideoItem) -> some View {
         SwipeToDelete {
-            remove(video)
+            if tab == 0 { store.removeFavorite(video) }
+            else { store.removeHistory(video) }
         } content: {
-            NavigationLink(value: WatchRoute(video: video)) {
-                HStack(alignment: .top, spacing: 12) {
-                    thumbWithBadge(video)
-                    Text(video.title)
-                        .font(N.card)
-                        .lineSpacing(N.cardLineSpacing)
-                        .foregroundColor(N.text)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
-                        .multilineTextAlignment(.leading)
-                    Spacer(minLength: 0)
+            HStack(spacing: 0) {
+                NavigationLink(value: WatchRoute(video: video)) {
+                    HStack(alignment: .top, spacing: 12) {
+                        thumbWithBadge(video)
+                        Text(video.title)
+                            .font(N.card)
+                            .lineSpacing(N.cardLineSpacing)
+                            .foregroundColor(N.text)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(TapStyle(pressedOpacity: 0.7))
+                Glyph(icon: "trash", size: 19, color: N.sub,
+                      label: tab == 0 ? "Remove favorite" : "Remove from history") {
+                    if tab == 0 { store.removeFavorite(video) }
+                    else { store.removeHistory(video) }
+                }
             }
-            .buttonStyle(TapStyle(pressedOpacity: 0.7))
             .padding(.horizontal, Layout.margin)
             .padding(.vertical, 6)
             .background(N.bg)
-            .contextMenu {
-                Button(role: .destructive) { remove(video) } label: {
-                    Label(tab == 0 ? "Remove Favorite" : "Remove from History",
-                          systemImage: "trash")
-                }
-            }
-            .accessibilityAction(named: "Remove") { remove(video) }
         }
     }
 
@@ -214,7 +166,6 @@ struct LibraryView: View {
 private struct ActiveDownloadRow: View {
     @ObservedObject var task: DownloadTask
     @Environment(\.colorScheme) private var colorScheme
-    @State private var confirmCancel = false
 
     var body: some View {
         let percent = Int(task.progress * 100)
@@ -335,14 +286,9 @@ private struct ActiveDownloadRow: View {
                   color: task.state == .failed ? N.red : N.sub,
                   label: task.state == .failed
                     ? "Delete failed download" : "Cancel download") {
-                confirmCancel = true
+                Downloads.shared.cancel(task)
             }
             }
-        }
-        .confirmationDialog("Remove this download?", isPresented: $confirmCancel,
-                            titleVisibility: .visible) {
-            Button("Remove", role: .destructive) { Downloads.shared.cancel(task) }
-            Button("Keep", role: .cancel) {}
         }
         .padding(.horizontal, Layout.margin)
         .padding(.vertical, 6)
@@ -425,39 +371,31 @@ private struct CompletedRow: View {
                     .scaleEffect(0.9) // ~radius 9 spinner
                     .frame(width: 44, height: 44)
             } else {
-                Menu {
-                    Button {
-                        Task {
-                            if let file = await Downloads.shared.localFile(video) {
-                                let ok = await SaveToPhone.toPhotos(file: file)
-                                toast(ok ? "Saved to Photos"
-                                         : "Could not save to Photos",
-                                      aboveDock: true)
-                            } else {
-                                toast("File missing", aboveDock: true)
-                            }
+                Glyph(icon: "photo.on.rectangle", size: 20, color: N.text,
+                      label: "Save to Photos") {
+                    Task {
+                        if let file = await Downloads.shared.localFile(video) {
+                            let ok = await SaveToPhone.toPhotos(file: file)
+                            toast(ok ? "Saved to Photos"
+                                     : "Could not save to Photos",
+                                  aboveDock: true)
+                        } else {
+                            toast("File missing", aboveDock: true)
                         }
-                    } label: { Label("Save to Photos", systemImage: "photo.on.rectangle") }
-                    Button {
-                        Task {
-                            if let file = await Downloads.shared.localFile(video) {
-                                SaveToPhone.share(items: [file])
-                            } else {
-                                toast("File missing", aboveDock: true)
-                            }
-                        }
-                    } label: { Label("Share or Save to Files", systemImage: "square.and.arrow.up") }
-                    Button(role: .destructive, action: onDelete) {
-                        Label("Delete Download", systemImage: "trash")
                     }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 20))
-                        .foregroundColor(N.text)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
                 }
-                .accessibilityLabel("Download options")
+                Glyph(icon: "square.and.arrow.up", size: 20, color: N.text,
+                      label: "Share or save to Files") {
+                    Task {
+                        if let file = await Downloads.shared.localFile(video) {
+                            SaveToPhone.share(items: [file])
+                        } else {
+                            toast("File missing", aboveDock: true)
+                        }
+                    }
+                }
+                Glyph(icon: "trash", size: 20, color: N.sub,
+                      label: "Delete download", onTap: onDelete)
             }
         }
         .padding(.horizontal, Layout.margin)
@@ -486,7 +424,6 @@ private struct SwipeToDelete<Content: View>: View {
 
     @State private var offset: CGFloat = 0
     @State private var swiping = false
-    @GestureState private var touching = false
 
     var body: some View {
         ZStack(alignment: .trailing) {
@@ -501,7 +438,6 @@ private struct SwipeToDelete<Content: View>: View {
         .clipped()
         .simultaneousGesture(
             DragGesture(minimumDistance: 24)
-                .updating($touching) { _, state, _ in state = true }
                 .onChanged { value in
                     let dx = value.translation.width
                     let dy = value.translation.height
@@ -514,9 +450,9 @@ private struct SwipeToDelete<Content: View>: View {
                     offset = min(dx, 0)
                 }
                 .onEnded { value in
-                    // A quick flick alone never deletes.
                     let shouldDelete = swiping
-                        && value.translation.width < -UIScreen.main.bounds.width * 0.45
+                        && (value.translation.width < -120
+                            || value.predictedEndTranslation.width < -220)
                     swiping = false
                     if shouldDelete {
                         withAnimation(.easeOut(duration: 0.2)) {
@@ -524,22 +460,11 @@ private struct SwipeToDelete<Content: View>: View {
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                             onDelete()
-                            // Same id comes back on Undo: don't keep it off screen.
-                            offset = 0
                         }
                     } else {
                         withAnimation(.easeOut(duration: 0.2)) { offset = 0 }
                     }
                 }
         )
-        .onChange(of: touching) { down in
-            guard !down else { return }
-            DispatchQueue.main.async {
-                if swiping {
-                    swiping = false
-                    withAnimation(.easeOut(duration: 0.2)) { offset = 0 }
-                }
-            }
-        }
     }
 }

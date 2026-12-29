@@ -1,18 +1,4 @@
 import SwiftUI
-import Network
-
-/// Lets an empty result tell "offline" apart from "no matches".
-private final class Reachability: ObservableObject {
-    @Published var online = true
-    private let monitor = NWPathMonitor()
-    init() {
-        monitor.pathUpdateHandler = { [weak self] path in
-            DispatchQueue.main.async { self?.online = path.status == .satisfied }
-        }
-        monitor.start(queue: DispatchQueue(label: "noir.reachability"))
-    }
-    deinit { monitor.cancel() }
-}
 
 // Search tab. Live results, recent searches, numbered pagination.
 
@@ -56,7 +42,6 @@ struct SearchView: View {
         }
     }
 
-    @StateObject private var network = Reachability()
     @ObservedObject private var store = Store.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.noirTabActive) private var tabActive
@@ -67,6 +52,7 @@ struct SearchView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         Color.clear.frame(height: 0).id("searchTop")
+                        PageTitle(text: "Search")
                         field
                             .padding(.horizontal, Layout.margin)
                             .padding(.bottom, 14)
@@ -83,11 +69,6 @@ struct SearchView: View {
             }
         }
         .background(N.bg.ignoresSafeArea())
-        // Remember a query once its results were actually used (a video
-        // was opened or the tab left), not on every typing pause.
-        .onDisappear {
-            if !videos.isEmpty { store.addSearch(query) }
-        }
         .onChange(of: tabActive) { active in
             if !active {
                 loadTask?.cancel()
@@ -119,13 +100,11 @@ struct SearchView: View {
                   hint: "Results can still arrive.")
                 .frame(minHeight: 320)
         } else if videos.isEmpty {
-            Empty(icon: network.online ? "magnifyingglass" : "wifi.slash",
-                  title: network.online ? "No Results" : "You're Offline",
-                  hint: network.online
-                      ? "Try another spelling, or search again."
-                      : "Reconnect, then try again.",
-                  action: "Try Again") {
-                retry()
+            Empty(icon: "magnifyingglass",
+                  title: "No Results",
+                  hint: "Nothing matched.",
+                  action: "Clear Search") {
+                cancel()
             }
             .frame(minHeight: 320)
         } else {
@@ -187,7 +166,7 @@ struct SearchView: View {
                     .transition(.opacity)
                 }
             }
-            .frame(minHeight: 44)
+            .frame(minHeight: 36)
             .contentShape(Rectangle())
             .onTapGesture { focused = true }
             .background(N.fill)
@@ -279,7 +258,7 @@ struct SearchView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 16))
                     .foregroundColor(N.faint)
-                    .frame(width: 44, height: 44)
+                    .padding(10)
                     .contentShape(Rectangle())
             }
         }
@@ -292,21 +271,9 @@ struct SearchView: View {
     private func submitSearch() {
         debounceTask?.cancel()
         debounceTask = nil
-        let typed = text.trimmingCharacters(in: .whitespaces)
-        if typed.count >= Self.minLength { store.addSearch(typed) }
+        // Only a submitted search enters history; live typing does not.
+        store.addSearch(text)
         search(text)
-    }
-
-    private func retry() {
-        let q = query, p = page
-        Task { @MainActor in
-            await SearchEngine.shared.clearCache()
-            guard query == q else { return }
-            pageCache = [:]
-            pageCacheDates = [:]
-            donePages = []
-            search(q, page: p)
-        }
     }
 
     private func search(_ raw: String, page targetPage: Int = 1) {
@@ -459,7 +426,6 @@ struct SearchView: View {
         debounceTask = nil
         text = term
         focused = false
-        store.addSearch(term)
         search(term)
     }
 }
