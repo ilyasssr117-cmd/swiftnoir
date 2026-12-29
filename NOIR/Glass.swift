@@ -264,8 +264,8 @@ private func makeGlassMesh(size: CGSize) -> NSObject? {
     guard let object = meshClass as? NSObject,
           let method = object.method(for: selector) else { return nil }
     typealias Factory = @convention(c) (
-        AnyObject, Selector, UInt, UnsafeMutablePointer<MeshVertex>,
-        UInt, UnsafeMutablePointer<MeshFace>, NSString) -> NSObject?
+        AnyObject, Selector, UInt, UnsafeMutableRawPointer,
+        UInt, UnsafeMutableRawPointer, NSString) -> NSObject?
     let factory = unsafeBitCast(method, to: Factory.self)
 
     let width = size.width
@@ -362,13 +362,15 @@ private func makeGlassMesh(size: CGSize) -> NSObject? {
                 w0: 0, w1: 0, w2: 0, w3: 0))
         }
     }
-    return vertices.withUnsafeMutableBufferPointer { vertexBuffer in
-        faces.withUnsafeMutableBufferPointer { faceBuffer in
+    return vertices.withUnsafeMutableBufferPointer { vertexBuffer -> NSObject? in
+        faces.withUnsafeMutableBufferPointer { faceBuffer -> NSObject? in
             guard let vertexBase = vertexBuffer.baseAddress,
                   let faceBase = faceBuffer.baseAddress else { return nil }
             return factory(meshClass, selector,
-                           UInt(vertices.count), vertexBase,
-                           UInt(faces.count), faceBase,
+                           UInt(vertices.count),
+                           UnsafeMutableRawPointer(vertexBase),
+                           UInt(faces.count),
+                           UnsafeMutableRawPointer(faceBase),
                            "none" as NSString)
         }
     }
