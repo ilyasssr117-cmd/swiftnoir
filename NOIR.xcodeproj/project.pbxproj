@@ -208,7 +208,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "xcrun swiftc -sdk \"$(xcrun --sdk iphoneos --show-sdk-path)\" -target arm64-apple-ios17.0 -typecheck NOIR/*.swift 2>&1 | head -60 | while IFS= read -r line; do echo \"::error::$line\"; done; exit 0\n";
+			shellScript = "xcrun swiftc -sdk \"$(xcrun --sdk iphoneos --show-sdk-path)\" -target arm64-apple-ios17.0 -typecheck NOIR/*.swift 2>&1 | grep -E \"error:\" | head -40 | while IFS= read -r line; do echo \"::error::$line\"; done; echo \"::error::TYPECHECK_DONE\"; actool --version 2>&1 | head -2 | while IFS= read -r line; do echo \"::error::ACTOOL $line\"; done; exit 0\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
